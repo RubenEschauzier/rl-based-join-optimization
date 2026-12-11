@@ -1,0 +1,62 @@
+diff --git a/scripts/train.py b/scripts/train.py
+index 8a05fdf..73e7c57 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -51,11 +51,16 @@ def _set_seeds(seed: int):
+         torch.cuda.manual_seed_all(seed)
+ 
+ 
+-def gnce_loss(pred_log: torch.Tensor, y: torch.Tensor, log_y: torch.Tensor, reduction: str = "mean") -> torch.Tensor:
++def gnce_loss(pred_log: torch.Tensor, y: torch.Tensor, log_y: torch.Tensor, censored=None,
++              reduction: str = "mean") -> torch.Tensor:
+     """MSE on log-cardinality. An empty result (y = 0) is below 1: a prediction of log 1 = 0 or less is right, one
+-    above costs pred_log^2 (instead of the distance to log 1e-7 = -16.1 that clamping y gives)."""
++    above costs pred_log^2 (instead of the distance to log 1e-7 = -16.1 that clamping y gives).
++    A censored example's count is only a lower bound (its count timed out): it costs max(0, log_y - pred_log)^2,
++    nothing when the prediction is above the bound."""
+     diff = pred_log - log_y
+     diff = torch.where(y.to(diff.device) == 0, torch.clamp(pred_log, min=0.0), diff)
++    if censored is not None:
++        diff = torch.where(censored.to(device=diff.device, dtype=torch.bool), torch.clamp(diff, max=0.0), diff)
+     sq = diff ** 2
+     return sq.sum() if reduction == "sum" else sq.mean()
+ 
+@@ -99,7 +104,7 @@ def _run_eval_epoch(
+             continue
+ 
+ 
+-        loss_sum = float(gnce_loss(pred_log.squeeze(-1), y, log_y, reduction="sum").item())
++        loss_sum = float(gnce_loss(pred_log.squeeze(-1), y, log_y, getattr(batch, "censored", None), reduction="sum").item())
+         mae_sum = float(torch.sum(torch.abs(pred - y)).item())
+         qerr_sum = float(torch.sum(_q_error(pred, y)).item())
+ 
+@@ -299,7 +304,7 @@ def train(config: GNCEConfig, run_dir: Path):
+                 batch=batch.batch,
+             ).to(torch.float64)
+ 
+-            loss = gnce_loss(pred_log.squeeze(-1), y, log_y)
++            loss = gnce_loss(pred_log.squeeze(-1), y, log_y, getattr(batch, "censored", None))
+             loss.backward()
+             optimizer.step()
+ 
+@@ -309,7 +314,7 @@ def train(config: GNCEConfig, run_dir: Path):
+                 pred = torch.exp(pred_log).squeeze(-1).to(torch.float32)
+                 n = int(y.numel())
+                 if n > 0:
+-                    loss_sum = float(gnce_loss(pred_log.squeeze(-1), y, log_y, reduction="sum").item())
++                    loss_sum = float(gnce_loss(pred_log.squeeze(-1), y, log_y, getattr(batch, "censored", None), reduction="sum").item())
+                     mae_sum = float(torch.sum(torch.abs(pred - y)).item())
+                     qerr_sum = float(torch.sum(_q_error(pred, y)).item())
+ 
+diff --git a/src/datasets.py b/src/datasets.py
+index aca1fcd..f6d7506 100644
+--- a/src/datasets.py
++++ b/src/datasets.py
+@@ -148,6 +148,7 @@ class GNCEQueries(InMemoryDataset):
+                 raise KeyError("Query object missing key 'y'.")
+             g.y = torch.tensor(float(y), dtype=torch.float32)
+             g.num_triples = int(len(q.get("triples", [])))
++            g.censored = torch.tensor(bool(q.get("censored", False)))  # count is a lower bound
+ 
+             # Metadata for logging/analysis
+             g.dataset_name = self.dataset_name

@@ -1,0 +1,34 @@
+# t_cv_repr_exact_separate_head_own_embeddings_hll.yaml with the two TripleGINEConv layers replaced by one
+# TripleEdgeTransformer (3 layers of triangular joins over term pairs, so paths of up to 8 patterns compose).
+model:
+  type: GINEConv
+  embedding:
+    layers:
+      - type: TripleEdgeTransformer
+        in_channels: 136
+        edge_dim: 137
+        hidden_channels: 128
+        out_channels: 200
+        num_layers: 3
+        id: tet_1
+
+      - type: SumAggregation
+        id: sum_agg
+
+  heads:
+    - estimation_type: cardinality
+      layers:
+        - type: Linear
+          in_features: 200
+          out_features: 50
+          id: card_nn_lin_1
+        - type: ReLU
+          id: card_nn_relu_1
+        - type: Linear
+          in_features: 50
+          out_features: 1
+          id: card_nn_lin_2
+
+weight_location:
+  directory: ""
+  chkp: true

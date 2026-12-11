@@ -1,0 +1,20 @@
+# forest_value_watdiv_fast_v1_qlever_vw.yaml with sampled labels (plan_sampling.py module text): the joins of a
+# failed plan execution come from sampled executions of the plan (RAND() samplers placed by the cardinality model's
+# estimates, two repeats, trusted labels only) instead of the subset-count fallback; training only (validation keeps
+# exact counts).
+#   python -m src.supervised_value_estimation.amortized_dp.online.train_forest_value \
+#     --config-name forest_value_watdiv_fast_v1_qlever_sampling_vw.yaml
+defaults:
+  - forest_value_watdiv_fast_v1_qlever_vw
+  - _self_
+
+online:
+  plan_counting:
+    sampling:
+      enabled: true
+      budget_rows: 3.0e6     # sampled rows per join (the second check's failed-plan budget)
+      keep_rows: 1000        # split a sampler over both operands if one operand would keep fewer rows
+      level_factor: 16       # level 1: every sampler x 16 after a failed level 0
+      min_rows: 10           # trusted: both repeats >= min_rows rows ...
+      agree: 1.5             # ... and within this factor of each other
+      timeout_s: 30

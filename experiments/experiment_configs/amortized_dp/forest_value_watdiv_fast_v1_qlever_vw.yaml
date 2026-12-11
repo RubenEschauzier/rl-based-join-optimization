@@ -1,0 +1,33 @@
+# WatDiv online run on QLever's planning cost instead of C_out (cost.model qlever, work_function.py module text):
+# result rows + rows read by lazily read patterns (learned rows-read head, labels from the plan executions'
+# num-elements-read) + n log2 n of sorted join results. 98% of WatDiv fast_v1 queries have a pattern of >= 1M rows.
+# Per-row weights fitted on WatDiv execution times (diag work_check_watdiv, 2026-11-23: ns per row out 6.33 + merge
+# 6.45, lazy read 29.5 + merge 6.45, sort 6.12 per n log2 n, relative to a result row). Validation adds the heuristic
+# baseline "est heur GOO / beam-8" (the estimates with the analytic rows read). The label fixes of the 23-11 run;
+# censored targets are C_out only. The run without sampling (forest_value_watdiv_fast_v1_qlever_sampling_vw.yaml: with).
+#   python -m src.supervised_value_estimation.amortized_dp.online.train_forest_value \
+#     --config-name forest_value_watdiv_fast_v1_qlever_vw.yaml
+defaults:
+  - forest_value_watdiv_fast_v1_labelfix_vw
+  - _self_
+
+cost:
+  model: qlever
+  qlever:
+    out: 1.0
+    read: 2.81
+    sort: 0.48
+    lazy_rows: 1000000
+
+forest:
+  censored:
+    enabled: false
+
+online:
+  validation:
+    latency:                 # validation_latency.py: real execution times of these planners' plans (+ QLever native)
+      n_queries: 300         # every k-th validation query
+      planners: ["value beam-8", "value GOO", "est beam-8", "est heur beam-8", "GNCE beam-8"]
+      reference: est heur beam-8
+      repeats: 3
+      timeout_s: 30

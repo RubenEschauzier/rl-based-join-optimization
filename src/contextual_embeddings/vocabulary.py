@@ -33,6 +33,18 @@ def term_key(raw):
     return raw[1:-1] if raw.startswith("<") else raw
 
 
+def rdf2vec_key(term):
+    """rdf2vec model.json key of a vocabulary key: an IRI as it is, a literal by its lexical form
+    (rdf2vec stores str(literal): "shriveled", not the quoted N3 '"shriveled"')."""
+    if not term.startswith('"'):
+        return term
+    from rdflib.util import from_n3
+    try:
+        return str(from_n3(term))
+    except Exception:
+        return term
+
+
 class GraphTerms:
     """Vocabulary keys of a generator cache's entities and predicates, without loading the graph."""
 
@@ -102,7 +114,7 @@ def build(instances, predicates, queries_directory, rdf2vec_path, out_directory,
     vectors[0] = 0.0
     found = 0
     for i, term in enumerate(terms):
-        vector = rdf2vec.get(term)
+        vector = rdf2vec.get(rdf2vec_key(term))
         if vector is not None:
             vectors[i] = vector
             found += 1
@@ -121,3 +133,43 @@ def load(directory):
     with open(directory / "vocabulary.json") as f:
         terms = json.load(f)
     return terms, torch.load(directory / "init_vectors.pt")
+
+
+def extend_checkpoint(checkpoint_path, queries_directory, rdf2vec_path, out_path, seed=1):
+    """A contextualizer checkpoint whose vocabulary also holds the terms of the queries in queries_directory
+    (their `x` lists), for queries outside the workload it was trained on (e.g. the generator's failed queries).
+    The token table is frozen in training (training.freeze_table), so a term added afterwards gets the row it would
+    have had in the vocabulary: its rdf2vec vector, else a random vector of the same scale (as build). Existing rows
+    keep their index and value. Returns (number of terms added, of which with an rdf2vec vector)."""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    known = set(checkpoint["terms"])
+    new = set()
+    for path in glob.glob(os.path.join(queries_directory, "*.json")):
+        for record in json.load(open(path)):
+            new.update(t for t in record["x"] if t not in known)
+    new = sorted(new)
+    rdf2vec = json.load(open(rdf2vec_path))
+    table = checkpoint["state_dict"]["table.weight"]
+    scale = float(np.std(np.asarray(list(rdf2vec.values())[:20000], dtype=np.float32)))
+    rows = np.random.default_rng(seed).normal(0.0, scale, size=(len(new), table.shape[1])).astype(np.float32)
+    found = 0
+    for i, term in enumerate(new):
+        vector = rdf2vec.get(rdf2vec_key(term))
+        if vector is not None:
+            rows[i] = vector
+            found += 1
+    checkpoint["state_dict"]["table.weight"] = torch.cat([table, torch.from_numpy(rows).to(table.dtype)])
+    checkpoint["terms"] = list(checkpoint["terms"]) + new
+    checkpoint["extended_with"] = {"queries": str(queries_directory), "added": len(new), "with_rdf2vec": found}
+    torch.save(checkpoint, out_path)
+    return len(new), found
+
+
+if __name__ == "__main__":
+    import sys
+    # python -m src.contextual_embeddings.vocabulary extend <checkpoint> <queries dir> <rdf2vec json> <out checkpoint>
+    if len(sys.argv) != 6 or sys.argv[1] != "extend":
+        raise SystemExit("usage: python -m src.contextual_embeddings.vocabulary extend <checkpoint> <queries dir> "
+                         "<rdf2vec json> <out checkpoint>")
+    added, with_vector = extend_checkpoint(*sys.argv[2:6])
+    print(f"[vocabulary] added {added:,} terms ({with_vector:,} with an rdf2vec vector) -> {sys.argv[5]}")

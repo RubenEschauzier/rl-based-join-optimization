@@ -1,0 +1,39 @@
+# pretrain_experiment_triple_conv_hll_contextual_attention_subqueries_statistics_based_yago_fast_uncapped.yaml with the
+# TripleEdgeTransformer backbone (model config triple_edge_transformer_h64_hll.yaml); every other setting as there.
+# That config: the uncapped-YAGO counterpart of pretrain_experiment_triple_conv_hll_contextual_attention_subqueries_mixed_yago_v2.yaml
+# (every setting as there) on the statistics_based_yago_fast_uncapped workload: new rdf2vec (model_slim.json, the full
+# model restricted to the needed terms), contextualizer retrained on it (hard profile attention), sub-query labels
+# counted with a 15 s timeout.
+#   python main.py --config pretrain_experiment_triple_edge_transformer_h64_hll_contextual_attention_subqueries_statistics_based_yago_fast_uncapped.yaml \
+#       --config_dir experiments/experiment_configs/pretraining_experiments/pretrain_experiments_yago_mixed
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+pretraining:
+  endpoint: "http://localhost:9000/"
+  dataset_train: "data/generated_queries/statistics_based_yago_fast_uncapped/hll_contextual_attention/dataset_train"
+  dataset_val: "data/generated_queries/statistics_based_yago_fast_uncapped/hll_contextual_attention/dataset_val"
+  embeddings: "data/rdf2vec_embeddings/statistics_based_yago_fast_uncapped/model_slim.json"
+  model_config: "experiments/model_configs/pretrain_model/triple_edge_transformer_h64_hll.yaml"
+  occurrences_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/occurrences.json"
+  tp_cardinality_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/tp_cardinalities.json"
+  multiplicity_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/multiplicities.json"
+  hll_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/hll_sketches.json"
+  contextualizer_location: "experiments/experiment_outputs/statistics_based_yago_fast_uncapped/contextualizer_profiles_attention_hard/contextualizer.pt"
+  feature_type: "predicate_edge_hll_contextual"
+  n_epoch: 50
+  # Sub-query training (src/datastructures/subquery_training.py): full queries + their QLever-counted
+  # sub-queries, sliced from the full query as the DP does; censored loss (empty: only predictions
+  # above 0 are wrong; imputed timeout: only predictions below the imputed count are wrong).
+  subquery_labels_train: "data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_train.json"
+  subquery_labels_val: "data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_val.json"
+  censored_loss: true
+  subquery_fraction: 0.35
+  num_workers: 1                     # 1 slicing worker: ~9 GB instead of ~13.5 GB, so two trainings fit            # a fresh 35% of the 797k sub-queries per epoch, plus all 134k full queries
+  batch_size: 64
+  seed: 0
+  lr: 0.0001
+  experiment_root_directory: "experiments/experiment_outputs/statistics_based_yago_fast_uncapped/pretrained_models"
+

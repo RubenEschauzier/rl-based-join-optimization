@@ -1,0 +1,44 @@
+# Quotient factor-graph encoder trained end to end with the dual-stream TET (paper/QUOTIENT_FICE_SPEC.md).
+#   python -m src.quotient_encoder.build    --config experiments/experiment_configs/quotient_encoder/qf_full_yago_fast_uncapped.yaml
+#   python -m src.quotient_encoder.pretrain --config experiments/experiment_configs/quotient_encoder/qf_full_yago_fast_uncapped.yaml
+# First run: the full featurization (QF-Full). Training settings match E8f dstet
+# (pretrain_experiment_dual_stream_triple_edge_transformer_hll_contextual_attention_subqueries_statistics_based_yago_fast_uncapped.yaml).
+index:
+  generation_config: experiments/experiment_configs/query_generation/statistics_based_yago.yaml
+  directory: data/quotient_encoder/yago
+
+data:
+  # processed datasets of E8f: their scalar columns are kept, the 128-d embedding slice is replaced
+  dataset_train: data/generated_queries/statistics_based_yago_fast_uncapped/hll_contextual_attention/dataset_train
+  dataset_val: data/generated_queries/statistics_based_yago_fast_uncapped/hll_contextual_attention/dataset_val
+  subquery_labels_train: data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_train.json
+  subquery_labels_val: data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_val.json
+
+encoder:
+  hidden: 128                     # = width of the replaced embedding slice
+  layers: 3
+  super_feature_moments: true     # per-supernode degree profile on every feature (reverse-direction fix)
+  checkpoint: true                # activation checkpointing of the quotient GNN layers
+  incidence_on_gpu: true
+
+joint:
+  mode: replace                   # replace | concat
+  embed_slice: [8, 136]           # node x / edge_attr columns of the embedding
+  use_pair_stats: true
+  use_qc_edge: true
+
+model_config: experiments/model_configs/pretrain_model/dual_stream_triple_edge_transformer_hll_pairstats.yaml
+
+training:
+  n_epoch: 50
+  batch_size: 64
+  subquery_fraction: 0.35
+  subquery_val_examples: 20000
+  lr: 0.0001                      # Adam, as E8f (encoder and decoder)
+  encoder_lr: 0.0001
+  weight_decay: 0.0
+  grad_clip: 10.0
+  num_workers: 1
+  seed: 0
+  output_root: experiments/experiment_outputs/statistics_based_yago_fast_uncapped/quotient_encoder
+  name: qf_full

@@ -137,3 +137,87 @@ def test_graph_terms_of_a_dictionary_encoded_graph(tmp_path):
     assert sorted(terms.predicate_terms()) == ["http://x.org/follows", "http://x.org/name"]
     ids = terms.entity_ids(keys | {"http://x.org/nobody"})
     assert set(ids) == keys and all(terms.entity(i) == k for k, i in ids.items())
+
+
+def test_vocabulary_finds_literals_under_their_rdf2vec_key(tmp_path):
+    """Literals are keyed in quoted N3 form, rdf2vec stores their lexical form."""
+    import json
+    from src.contextual_embeddings import vocabulary as vocab
+    queries = tmp_path / "queries"
+    queries.mkdir()
+    (queries / "q.json").write_text(json.dumps([{"x": ['"deaf gauntlets"', '"6"^^<http://www.w3.org/2001/XMLSchema#integer>',
+                                                       "http://x.org/User0", '"missing"']}]))
+    rdf2vec = {"deaf gauntlets": [1.0, 1.0], "6": [2.0, 2.0], "http://x.org/User0": [3.0, 3.0], "other": [0.0, 0.0]}
+    (tmp_path / "model.json").write_text(json.dumps(rdf2vec))
+    terms, vectors = vocab.build([], [], str(queries), str(tmp_path / "model.json"), tmp_path / "vocab")
+    row = {t: vectors[i].tolist() for i, t in enumerate(terms)}
+    assert row['"deaf gauntlets"'] == [1.0, 1.0]
+    assert row['"6"^^<http://www.w3.org/2001/XMLSchema#integer>'] == [2.0, 2.0]
+    assert row["http://x.org/User0"] == [3.0, 3.0]
+    assert row['"missing"'] not in ([0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0])
+
+
+def test_contextual_concat_featurizer_appends_the_contextual_block():
+    from src.query_featurizers.featurize_predicate_edges_tp_hll_contextual import \
+        QueryToEdgePredicateGraphHllContextualConcat
+    vectors = {E + "1": [1.0, 1.0, 1.0], E + "2": [2.0, 2.0, 2.0], E + "100": [3.0, 3.0, 3.0]}
+    x, c, d, p = rdflib.Variable("x"), rdflib.URIRef(E + "1"), rdflib.URIRef(E + "2"), rdflib.URIRef(E + "100")
+    patterns = [(x, p, c), (d, p, x)]
+    query = {"query": "q", "cardinality": 2.0, "triple_patterns": ["?x <p> <c> .", "<d> <p> ?x ."],
+             "rdflib_patterns": patterns, "type": "t"}
+    context = _FixedContext()
+    nodes, _ = context.embed_query(patterns)
+    base = QueryToEdgePredicateGraphHll(vectors, _Env()).transform_undirected(query)
+    concat = QueryToEdgePredicateGraphHllContextualConcat(vectors, _Env(), contextualizer=context).transform_undirected(query)
+    assert concat.x.shape == (base.x.shape[0], base.x.shape[1] + 3)
+    assert torch.equal(concat.x[:, :-3], base.x) and torch.equal(concat.edge_attr, base.edge_attr)
+    for row, term in enumerate([x, c, d]):                       # node order of get_node_features
+        assert torch.equal(concat.x[row, -3:], torch.as_tensor(nodes[term], dtype=torch.float))
+
+
+def test_context_slice_norms_the_block_and_drops_it_per_query():
+    from src.models.model_layers.context_slice import ContextSlice
+    torch.manual_seed(0)
+    x = torch.randn(6, 5) * 10
+    batch = torch.tensor([0, 0, 1, 1, 1, 2])
+    layer = ContextSlice(2, 5, norm=True, p=0.5).eval()
+    out = layer(x, batch)
+    assert torch.equal(out[:, :2], x[:, :2])
+    assert torch.allclose(out[:, 2:].mean(1), torch.zeros(6), atol=1e-5)
+    layer.train()
+    dropped = set()
+    for _ in range(20):
+        out = layer(x, batch)
+        zero = (out[:, 2:] == 0).all(1)
+        for g in range(3):
+            assert zero[batch == g].all() or not zero[batch == g].any()          # whole query or nothing
+            dropped.add(bool(zero[batch == g].all()))
+        assert torch.equal(out[:, :2], x[:, :2])
+    assert dropped == {True, False}
+    raw = ContextSlice(2, 5, norm=False, p=0.0).train()
+    assert torch.equal(raw(x, batch), x)
+
+
+def test_extended_checkpoint_keeps_old_terms_and_adds_new_ones(tmp_path):
+    """New query terms get their rdf2vec row (else random at rdf2vec scale); old terms embed exactly as before."""
+    import json
+    from src.contextual_embeddings import vocabulary as vocab
+    model = _model()
+    torch.save({"state_dict": model.state_dict(), "hidden": 6, "layers": 2, "terms": TERMS}, tmp_path / "c.pt")
+    queries = tmp_path / "failed"
+    queries.mkdir()
+    (queries / "q.json").write_text(json.dumps([{"x": [E + "1", E + "7", '"lit"', E + "8"]}]))
+    rdf2vec = {E + "7": [float(i) for i in range(8)], "lit": [9.0] * 8, E + "1": [5.0] * 8}
+    (tmp_path / "model.json").write_text(json.dumps(rdf2vec))
+    added, found = vocab.extend_checkpoint(tmp_path / "c.pt", queries, tmp_path / "model.json", tmp_path / "e.pt")
+    assert (added, found) == (3, 2)                   # E1 known; E7 and "lit" from rdf2vec, E8 random
+    before, after = FrozenContextualizer(tmp_path / "c.pt"), FrozenContextualizer(tmp_path / "e.pt")
+    table = after.model.table.weight
+    assert torch.equal(table[:len(TERMS)], model.table.weight.detach())
+    assert table[after.token(rdflib.URIRef(E + "7"))].tolist() == rdf2vec[E + "7"]
+    assert table[after.token(rdflib.Literal("lit"))].tolist() == [9.0] * 8
+    assert after.token(rdflib.URIRef(E + "8")) > 0 and before.token(rdflib.URIRef(E + "8")) == 0
+    x, p = rdflib.Variable("x"), rdflib.URIRef(E + "100")
+    old_query = [(x, p, rdflib.URIRef(E + "1")), (x, rdflib.URIRef(E + "101"), rdflib.URIRef(E + "2"))]
+    a, b = before.embed_query(old_query)[0], after.embed_query(old_query)[0]
+    assert all(np.array_equal(a[t], b[t]) for t in a)

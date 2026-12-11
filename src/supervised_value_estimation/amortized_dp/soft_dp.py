@@ -166,6 +166,46 @@ def expected_log_cost(structure: SubsetStructure, mu: torch.Tensor, logcard: tor
     return peak + torch.log((weight * torch.exp(torch.clamp(logcard - peak, max=0.0))).sum())
 
 
+def plan_log_prob(structure: SubsetStructure, log_p, tree) -> torch.Tensor:
+    """log p_tau(tree): the probability that the top-down draw from the full query with the split
+    distribution `log_p` (soft_dp's, aligned with structure.levels) builds the complete bushy.py `tree`,
+    i.e. the sum over its internal nodes U = U1 + U2 of log p(split | U). -inf if a node or split of the
+    tree is not in the structure (outside the family); differentiable in the cardinalities behind log_p."""
+    from src.supervised_value_estimation.amortized_dp import bushy
+    if structure.full < 0:
+        raise ValueError("the family holds no full set: no complete plan")
+    index = torch.full((int(structure.masks.max()) + 1,), -1, dtype=torch.int64, device=structure.device)
+    index[structure.masks] = torch.arange(len(structure.masks), device=structure.device)
+    level_of = {}                                        # subset position -> level, from the subset's size
+    total = torch.zeros((), device=structure.device, dtype=log_p[0].dtype if log_p else torch.float32)
+
+    def visit(node):
+        nonlocal total
+        if bushy.is_leaf(node):
+            return 1 << node
+        a, b = visit(node[0]), visit(node[1])
+        u = a | b
+        s1 = a if (u & -u) & a else b                    # s1 holds u's lowest pattern (split_pairs)
+        if u >= len(index) or s1 >= len(index) or int(index[u]) < 0 or int(index[s1]) < 0:
+            total = total + float("-inf")
+            return u
+        ui, s1i = index[u], index[s1]
+        if not level_of:
+            for li, (_, lu, _, _) in enumerate(structure.levels):
+                level_of[bin(int(structure.masks[lu[0]])).count("1")] = li
+        li = level_of.get(bin(u).count("1"))
+        if li is None:
+            total = total + float("-inf")
+            return u
+        _, lu, ls1, _ = structure.levels[li]
+        hit = torch.nonzero((lu == ui) & (ls1 == s1i)).squeeze(1)
+        total = total + (log_p[li][hit[0]] if len(hit) else float("-inf"))
+        return u
+
+    visit(tree)
+    return total
+
+
 def hard_plan(structure: SubsetStructure, log_p):
     """The plan of a hard DP's (tau = 0) one-hot split choices, as a bushy.py tree."""
     if structure.full < 0:

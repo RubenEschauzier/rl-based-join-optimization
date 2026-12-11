@@ -1,0 +1,25 @@
+# WatDiv online run on QLever's cost with LATENCY labels (2026-11-24): the QLever-cost run without sampling
+# (forest_value_watdiv_fast_v1_qlever_vw.yaml), warm started from its round 10, plus per-join execution times from the
+# plan executions (runtime tree step times, train_forest_value module text "Latency labels"): a timed join costs its
+# measured time in the targets, and a latency head corrects the formula's join cost (l1_latency). A plan is executed
+# again only while one of its joins has no time. Validation measures real execution times (validation.latency).
+#   python -m src.supervised_value_estimation.amortized_dp.online.train_forest_value \
+#     --config-name forest_value_watdiv_fast_v1_qlever_latency_vw.yaml
+defaults:
+  - forest_value_watdiv_fast_v1_qlever_vw
+  - _self_
+
+forest:
+  plan_warmup_rounds: 0      # warm started: V is trained
+  init_from:
+    model: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/forest_value/forest-value-23-11-2026-22-09-04/model-10.pt
+    planner: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/forest_value/forest-value-23-11-2026-22-09-04/planner-10.pt
+
+online:
+  rounds: 10
+  latency:
+    enabled: true
+    hidden: 64
+    l1_weight: 1.0
+    ns_per_row: 12.78        # one cost row (out weight 1.0) = out 6.33 + merge 6.45 ns (work_check_watdiv fit)
+    cache: []                # earlier runs' latency.pkl

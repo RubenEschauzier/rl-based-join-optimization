@@ -105,6 +105,14 @@ class QueryGymEstimatedCost(QueryGymBase):
 
 
     @staticmethod
+    def subject_object(pattern):
+        """Subject and object of a triple pattern string "s p o ." where the object may be a literal with spaces
+        (subjects and predicates never contain spaces)."""
+        s, _, o = pattern.strip().split(' ', 2)
+        o = o.rstrip()
+        return s, (o[:-2].rstrip() if o.endswith(' .') else o)
+
+    @staticmethod
     def sub_sample_term_features(term_features, triple_patterns, term_to_id, indexes_to_include):
         # Every node of the selected patterns exactly once (first occurrence): a term shared by several
         # patterns must not be repeated, since the model's sum readout would count each copy (the
@@ -112,10 +120,10 @@ class QueryGymEstimatedCost(QueryGymBase):
         # estimates on 16-pattern queries before this was fixed).
         x_index_to_include = []
         for index in indexes_to_include:
-            tp = triple_patterns[index].split(' ')
-            if tp[0] not in term_to_id or tp[2] not in term_to_id:
-                raise ValueError("Term {} or {} not in {}".format(tp[0], tp[2], term_to_id))
-            for term in (tp[0], tp[2]):
+            s, o = QueryGymEstimatedCost.subject_object(triple_patterns[index])
+            if s not in term_to_id or o not in term_to_id:
+                raise ValueError("Term {} or {} not in {}".format(s, o, term_to_id))
+            for term in (s, o):
                 node = int(term_to_id[term])
                 if node not in x_index_to_include:
                     x_index_to_include.append(node)

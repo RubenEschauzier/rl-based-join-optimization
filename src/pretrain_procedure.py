@@ -1,5 +1,6 @@
 import faulthandler
 import math
+import random
 
 import numpy as np
 import torch
@@ -7,7 +8,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.tensorboard import SummaryWriter
 from torch_geometric.loader import DataLoader
 
-from src.datastructures.subquery_training import (CardinalityExamples, EpochSampler, SUBQUERY_FIELDS,
+from src.datastructures.subquery_training import (CardinalityExamples, EXACT, EpochSampler, LEFT, SUBQUERY_FIELDS,
                                                   censored_l1, subquery_metrics)
 from src.models.model_instantiator import ModelFactory
 from src.query_environments.blazegraph.query_environment_blazegraph import BlazeGraphQueryEnvironment
@@ -144,9 +145,9 @@ class DualMetricScheduler:
         return self.optimizer.param_groups[0]['lr']
 
 
-def validate_model_dataset(model, val_dataset_loader, loss_fn, device, print_top_k=5):
+def validate_model_dataset(model, val_dataset_loader, loss_fn, device, print_top_k=5, censored_loss=False):
     model.eval()
-    losses, maes = [], []
+    loss_sum, mae_sum, n_total = 0.0, 0.0, 0
     all_q_errors = []
     val_predictions = []
     all_p_empty, all_actual = [], []
@@ -165,16 +166,23 @@ def validate_model_dataset(model, val_dataset_loader, loss_fn, device, print_top
             pred = combined_log_prediction(cardinality, emptiness)
             p_empty = None if emptiness is None else torch.sigmoid(emptiness).cpu().numpy().tolist()
 
-        # Use expm1 to correctly invert log1p
-        pred_linear = torch.expm1(pred)
+        # Clamp log1p prediction before expm1 so an early outlier cannot overflow float32 to inf
+        pred_linear = torch.expm1(pred.clamp(max=80.0))
 
-        loss = loss_fn(pred, torch.log1p(y_true))
+        if censored_loss:
+            censor = torch.where(y_true == 0, torch.full_like(y_true, LEFT, dtype=torch.long),
+                                 torch.full_like(y_true, EXACT, dtype=torch.long))
+            loss = censored_l1(pred, y_true, censor)
+        else:
+            loss = loss_fn(pred, torch.log1p(y_true))
         mae = torch.mean(torch.abs(pred_linear - y_true))
 
         q_errors_raw = q_error_fn(pred_linear, y_true)
 
-        losses.append(loss.item())
-        maes.append(mae.item())
+        n_batch = int(y_true.numel())
+        loss_sum += loss.item() * n_batch
+        mae_sum += mae.item() * n_batch
+        n_total += n_batch
 
         # Store the linear-scaled predictions, not the log-scaled ones
         preds_list = pred_linear.detach().cpu().numpy().tolist()
@@ -189,7 +197,8 @@ def validate_model_dataset(model, val_dataset_loader, loss_fn, device, print_top
                 "prediction": preds_list[i],
                 "actual": actuals_list[i],
                 "q_error": q_errors_list[i],
-                "type": val_batch.type[i] if hasattr(val_batch, 'type') else None
+                "type": (val_batch.type[i] if isinstance(val_batch.type, (list, tuple)) else val_batch.type)
+                if hasattr(val_batch, 'type') else None
             })
             if p_empty is not None:
                 val_predictions[-1]["p_empty"] = p_empty[i]
@@ -197,8 +206,8 @@ def validate_model_dataset(model, val_dataset_loader, loss_fn, device, print_top
             all_p_empty.extend(p_empty)
             all_actual.extend(actuals_list)
 
-    mean_loss = np.mean(losses)
-    mean_mae = np.mean(maes)
+    mean_loss = loss_sum / max(n_total, 1)
+    mean_mae = mae_sum / max(n_total, 1)
 
     q_error_array = np.array(all_q_errors)
     percentiles = np.percentile(q_error_array, [50, 90, 95, 99])
@@ -236,7 +245,8 @@ def _predict(model, batch, device):
 def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_config_location,
                             device, n_epoch, batch_size, lr, weight_decay=0.0,
                             subquery_labels_train=None, subquery_labels_val=None, censored_loss=False,
-                            subquery_fraction=1.0, subquery_val_examples=20000, num_workers=2, resume=False):
+                            subquery_fraction=1.0, subquery_val_examples=20000, num_workers=2, resume=False,
+                            seed=None, grad_clip=10.0):
     """With subquery_labels_train (src/datastructures/subquery_training.py): train on the full
     queries plus their counted sub-queries (a fresh `subquery_fraction` of them per epoch), with
     the censored loss when censored_loss; validation adds sub-query metrics (val_sub_*) on a fixed
@@ -276,7 +286,8 @@ def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_con
         print(f"Training examples: {examples.n_full:,} full queries + {examples.n_sub:,} sub-queries "
               f"({subquery_fraction:.0%} of them per epoch), censored loss: {censored_loss}")
         train_data_loader = DataLoader(examples, batch_size=batch_size,
-                                       sampler=EpochSampler(examples, subquery_fraction, seed=start_epoch),
+                                       sampler=EpochSampler(examples, subquery_fraction,
+                                                            seed=(0 if seed is None else seed) + start_epoch),
                                        num_workers=num_workers, persistent_workers=num_workers > 0)
         if subquery_labels_val:
             val_examples = CardinalityExamples(validation_dataset, subquery_labels_val, include_full=False,
@@ -286,7 +297,7 @@ def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_con
                                         num_workers=0)       # no extra forks next to the training workers
     else:
         train_data_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_data_loader = DataLoader(validation_dataset, batch_size=1, shuffle=False)
+    val_data_loader = DataLoader(validation_dataset, batch_size=256, shuffle=False)
 
     train_summary = TrainSummary([
         ("train_loss", "min"),
@@ -309,16 +320,10 @@ def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_con
     # weight_decay > 0: AdamW (decoupled weight decay); otherwise plain Adam as before
     optimizer = (torch.optim.AdamW(gine_conv_model.parameters(), lr=lr, weight_decay=weight_decay)
                  if weight_decay else torch.optim.Adam(gine_conv_model.parameters(), lr=lr))
-    # scheduler = ReduceLROnPlateau(optimizer, 'min',
-    #                               patience=3,
-    #                               threshold=1e-2
-    #                               )
-    scheduler = DualMetricScheduler(optimizer,
-                                    patience=3,
-                                    threshold=1e-2
-                                    )
+    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3,
+                                  threshold=1e-2, threshold_mode='rel', min_lr=1e-6)
 
-    previous_lr = scheduler.get_last_lr()
+    previous_lr = optimizer.param_groups[0]['lr']
     loss_fn = torch.nn.L1Loss(reduction="mean")
     # loss_fn = torch.nn.MSELoss(reduction="mean")
 
@@ -348,6 +353,8 @@ def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_con
             if aux_load_balance_loss:
                 loss += lambda_aux * aux_load_balance_loss
             loss.backward()
+            if grad_clip:
+                torch.nn.utils.clip_grad_norm_(gine_conv_model.parameters(), grad_clip)
 
             optimizer.step()
             train_losses.append(loss.item())
@@ -355,7 +362,8 @@ def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_con
 
         # noinspection PyTypeChecker
         val_loss, val_mae, val_q_error, val_predictions, stats_q_error = (
-            validate_model_dataset(gine_conv_model, val_data_loader, loss_fn, device=device))
+            validate_model_dataset(gine_conv_model, val_data_loader, loss_fn, device=device,
+                                   censored_loss=censored_loss))
         print('Epoch {}/{}, average train loss: {}, val_loss: {}, val_mae: {}, val_q_error: {}'.
             format(i+1, n_epoch, np.mean(train_losses), val_loss, val_mae, val_q_error))
         if sub_val_loader is not None:
@@ -363,11 +371,11 @@ def run_pretraining_dataset(train_dataset, validation_dataset, writer, model_con
                                                   lambda model, batch: _predict(model, batch, device)))
         print(stats_q_error)
 
-        if scheduler.get_last_lr() != previous_lr:
-            print("INFO: Lr Updated from {} to {}".format(previous_lr, scheduler.get_last_lr()))
-            previous_lr = scheduler.get_last_lr()
-
-        scheduler.step(np.mean(train_losses), val_loss)
+        scheduler.step(val_loss)
+        current_lr = optimizer.param_groups[0]['lr']
+        if current_lr != previous_lr:
+            print("INFO: Lr Updated from {} to {}".format(previous_lr, current_lr))
+            previous_lr = current_lr
         val_summary_epoch =  {
             "train_loss": float(np.mean(train_losses)),
             "val_loss": float(val_loss),
@@ -392,6 +400,12 @@ def main_pretraining_dataset(queries_location_train, queries_location_val,
                              to_load=None, device='cpu'
                              ):
     faulthandler.enable()
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
     if resume_from:                                # continue an existing run in its own directory
         writer.experiment_directory = resume_from
     else:
@@ -412,6 +426,7 @@ def main_pretraining_dataset(queries_location_train, queries_location_val,
     run_pretraining_dataset(train_dataset, val_dataset, writer, model_config_location, device, n_epoch, batch_size, lr,
                             weight_decay=weight_decay, subquery_labels_train=subquery_labels_train,
                             subquery_labels_val=subquery_labels_val, censored_loss=censored_loss,
-                            subquery_fraction=subquery_fraction, resume=bool(resume_from), num_workers=num_workers)
+                            subquery_fraction=subquery_fraction, resume=bool(resume_from), num_workers=num_workers,
+                            seed=seed)
     return train_dataset, val_dataset
 

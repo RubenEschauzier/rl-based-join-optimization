@@ -1,0 +1,12 @@
+[submodule "external/wdbench"]
+	path = external/wdbench
+	url = https://github.com/MillenniumDB/WDBench
+[submodule "external/gnce"]
+	path = external/gnce
+	url = https://github.com/DE-TUM/GNCE
+[submodule "external/fice"]
+	path = external/fice
+	url = https://github.com/TimEricSchwabe/fully-inductive-cardinality-estimation
+[submodule "external/bgpgen"]
+	path = external/bgpgen
+	url = https://github.com/DE-TUM/rdf-subgraph-sampler

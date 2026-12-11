@@ -34,9 +34,14 @@ time-cpu the same planning on the CPU (--cpu-threads torch threads, default 1 as
 execute  every plan forced on QLever (runtime_tree.bushy_sparql) and every query unforced ("QLever"), `--repeats`
          times, the planners' order rotated per query and repetition (planners with the same plan share its
          executions), one request at a time per endpoint (a thread
-         each), QLever's cache cleared before every execution (cmd=clear-cache with the servers' access token, by
-         default from data/qlever/qlever_yago/qlever_yago.env): even with a 0-byte cache QLever keeps EMPTY results
-         (size 0), so a repeat, or another planner's plan with the same empty subtree, would get it for free. Per
+         each), QLever's cached result evicted before every execution: even with a 0-byte cache QLever keeps its
+         most recent result (also non-empty ones: a repeat of a 27 s query took 5 ms; work of 2026-11-20), so a
+         repeat, or another planner's plan with the same subtree, would get it for free. --evict dummy (default): a
+         tiny query first, COUNT of { <s> ?p ?o } for a subject of the data (3-5 ms), whose result replaces the
+         cached one; it shares no subtree with the workload, whose predicates are constants (an absent predicate
+         would not do: QLever answers it from the index metadata without caching). --evict clear-cache:
+         cmd=clear-cache with the servers' access token (--access-token or --env-file). --evict none: nothing.
+         Executions that still used a cached result are flagged (cached) and left out of the report. Per
          execution: QLever's planning ms (meta.time_query_planning), execution ms (the
          root operator), time.total, censoring, cache status, executed C_out (sum of the join results' rows) and the
          result size. Resumable: executions.jsonl is appended per chunk and finished (query, planner, repeat) skipped.
@@ -74,6 +79,7 @@ from omegaconf import OmegaConf
 from src.supervised_value_estimation.amortized_dp import bushy, forest_value as fv, history_dp, soft_dp
 from src.supervised_value_estimation.amortized_dp.bushy_train import load_backbone, load_split
 from src.supervised_value_estimation.amortized_dp.online.runtime_tree import bushy_sparql
+from src.supervised_value_estimation.amortized_dp.online.true_cardinalities import eviction_query  # noqa: F401 (used, re-exported)
 from src.supervised_value_estimation.amortized_dp.online.train_forest_value import encoder
 from src.supervised_value_estimation.amortized_dp.online.train_online_bushy import executed_cout
 from src.supervised_value_estimation.amortized_dp.online.train_plan_loss import (Query, failed_bound, plan_cost,
@@ -243,8 +249,9 @@ def access_token(args):
     raise ValueError(f"no QLEVER_ACCESS_TOKEN in {args.env_file}: pass --access-token")
 
 
-def run_on_endpoints(jobs, endpoints, token, timeout_s):
-    """[(tag, sparql)] -> [(tag, executor._interpret result)], one thread per endpoint, the cache cleared before each."""
+def run_on_endpoints(jobs, endpoints, token, timeout_s, evict="dummy"):
+    """[(tag, sparql)] -> [(tag, executor._interpret result)], one thread per endpoint, QLever's cached result evicted
+    before each (evict: "dummy", "clear-cache" with `token`, or "none")."""
     import queue
     import threading
 
@@ -262,13 +269,18 @@ def run_on_endpoints(jobs, endpoints, token, timeout_s):
 
     def worker(endpoint):
         session = requests.Session()
+        dummy = eviction_query(session, endpoint) if evict == "dummy" else None
         while True:
             try:
                 tag, text = work.get_nowait()
             except queue.Empty:
                 return
             try:
-                session.get(endpoint, params={"cmd": "clear-cache", "access-token": token}, timeout=30).raise_for_status()
+                if evict == "clear-cache":
+                    session.get(endpoint, params={"cmd": "clear-cache", "access-token": token}, timeout=30).raise_for_status()
+                elif evict == "dummy":
+                    session.post(endpoint, data=dummy, timeout=60, headers={
+                        "Accept": "application/sparql-results+json", "Content-Type": "application/sparql-query"}).raise_for_status()
                 r = session.post(endpoint, params={"timeout": sent, "send": 0}, headers=headers, data=text, timeout=effective + 30)
                 if r.status_code == 200:
                     body = r.json()
@@ -310,10 +322,11 @@ def execute_all(args):
                 if all((key, name, rep) in done for name in names):
                     continue
                 jobs.append(((key, tuple(names), rep), text))
-    endpoints, token = endpoints_of(args), access_token(args)
+    endpoints = endpoints_of(args)
+    token = access_token(args) if args.evict == "clear-cache" else None
     print(f"{len(jobs):,} executions to go ({len(done):,} done) on {len(endpoints)} endpoints", flush=True)
     for s in range(0, len(jobs), args.chunk):
-        results = run_on_endpoints(jobs[s:s + args.chunk], endpoints, token, args.timeout)
+        results = run_on_endpoints(jobs[s:s + args.chunk], endpoints, token, args.timeout, args.evict)
         with open(log, "a") as f:
             for (key, names, rep), res in results:
                 tree = res.get("tree") or {}
@@ -513,7 +526,9 @@ def main():
     p.add_argument("--hosts", default="", help="comma-separated hosts, with --ports-per-host and --base-port")
     p.add_argument("--ports-per-host", type=int, default=15)
     p.add_argument("--base-port", type=int, default=7000)
-    p.add_argument("--access-token", default="", help="QLever access token (for clear-cache); default from --env-file")
+    p.add_argument("--evict", choices=("dummy", "clear-cache", "none"), default="dummy",
+                   help="how QLever's cached result is evicted before each execution (see execute)")
+    p.add_argument("--access-token", default="", help="QLever access token (for --evict clear-cache); default from --env-file")
     p.add_argument("--env-file", default="data/qlever/qlever_yago/qlever_yago.env")
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--timeout", type=float, default=30.0, help="seconds per execution")

@@ -131,7 +131,7 @@ def bushy_sparql(tree, triple_patterns) -> str:
     return "SELECT * WHERE {\n" + group(tree, 1) + "\n}"
 
 
-def parse_bushy_execution(tree, plan_masks, triple_patterns):
+def parse_bushy_execution(tree, plan_masks, triple_patterns, strict=False):
     """Observations from one executed bushy plan (forced with bushy_sparql). `plan_masks` are the
     pattern masks of the plan's join results (bushy.internal_masks).
 
@@ -144,7 +144,10 @@ def parse_bushy_execution(tree, plan_masks, triple_patterns):
                to its total time. Keyed by the two operand masks (smaller first).
     aligned: the join sets are exactly the plan's. Step times through cached subtrees, or through
     an operand whose own timing is invalid, are dropped; cardinalities are kept. Scans as in the module text:
-    scan_rows only from scans read in full, scan_read from every finished scan."""
+    scan_rows only from scans read in full, scan_read from every finished scan.
+    strict: a join's rows only if its status says completed (a failed execution's runtime tree: a lazily
+    materialized join cut off by the failure is not completed). A join QLever skipped because its sibling was empty
+    has status "optimized out" and gives no rows either way."""
     pattern_terms = [TERM_PATTERN.findall(pattern)[:3] for pattern in triple_patterns]
     rows, steps, scan_rows, scan_read, joins = {}, {}, {}, {}, []
     state = {"unmatched": False, "cached": False}
@@ -169,7 +172,7 @@ def parse_bushy_execution(tree, plan_masks, triple_patterns):
         for child_mask, _, _ in children:
             mask |= child_mask
         if description.startswith(JOIN_PREFIXES):
-            finished = _finished(node)
+            finished = _finished(node) and (not strict or "completed" in str(node.get("status", "")).lower())
             total = node.get("total_time")
             operands = [c[0] for c in children]
             below = [c[1] for c in children]

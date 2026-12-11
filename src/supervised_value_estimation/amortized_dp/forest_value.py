@@ -36,7 +36,8 @@ with G predicted by the value network instead of being left out. Three parts:
    r^(S, p) = log1p |p| + logsigmoid(h(phi(S), phi(p), l''(S), log1p |p|)) is a learned rows-read head (ReadHead):
    at most the whole scan, starting at about all of it. Costs so far, subtree costs and G are then in these rows,
    and a forest with 2 components has V = c^ of its final join. C_out only: epinet, robust beams, start forests and
-   plan_scores.
+   plan_scores. With a latency head (latency_hidden > 0) c^(U) gets a learned log correction d(A, B) (LatencyHead,
+   0 at init), trained on measured join execution times (l1_latency; build_query_data's latency).
 
 Training (losses, on counted plans): per state F on a counted plan, its candidate merges m with child forests F_m
        Q^(m) = logaddexp( l''(U_m), V(F_m) )          estimated cost-to-go of F through m
@@ -79,7 +80,7 @@ from torch.utils.checkpoint import checkpoint
 from src.models.model_layers.row_readout import packed_to
 from src.supervised_value_estimation.amortized_dp import bushy
 from src.supervised_value_estimation.amortized_dp.labels import members
-from src.supervised_value_estimation.amortized_dp.work_function import (QLeverCost, WorkStitchTable, join_work,
+from src.supervised_value_estimation.amortized_dp.work_function import (QLeverCost, WorkStitchTable, join_work, latency_key,
                                                                         variable_masks)
 
 NEG = -1e4        # log of a zero cost (a single pattern costs nothing; nothing left to build)
@@ -252,20 +253,42 @@ class ReadHead(nn.Module):
         return l_p + F.logsigmoid(h)
 
 
+class LatencyHead(nn.Module):
+    """d(A, B) [M]: a learned log correction of a join's QLever cost towards its measured execution time (module text,
+    part 4), from standardised phi(A), phi(B), l''(A), l''(B), l''(U) and the lazy / sort flags of both operands;
+    symmetric in A and B. Starts at 0 (the formula)."""
+
+    def __init__(self, phi_dim=200, hidden=64):
+        super().__init__()
+        self.mlp = nn.Sequential(nn.Linear(2 * phi_dim + 7, hidden), nn.ReLU(), nn.Linear(hidden, hidden), nn.ReLU(),
+                                 nn.Linear(hidden, 1))
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, phi_a, phi_b, la, lb, lu, lazy_a, lazy_b, sort_a, sort_b):
+        def h(pa, pb, a, b, za, zb, sa, sb):
+            x = torch.stack([a / 10, b / 10, lu / 10, za.float(), zb.float(), sa.float(), sb.float()], 1)
+            return self.mlp(torch.cat([pa, pb, x], 1)).squeeze(1)
+        return 0.5 * (h(phi_a, phi_b, la, lb, lazy_a, lazy_b, sort_a, sort_b)
+                      + h(phi_b, phi_a, lb, la, lazy_b, lazy_a, sort_b, sort_a))
+
+
 class ForestPlanner(nn.Module):
     """The bound and the value network, with the phi standardisation (set from a sample of subsets). cost: None
     (C_out) or the fields of a work_function.QLeverCost (module text, part 4), with the rows-read head."""
 
-    def __init__(self, phi_dim=200, d=64, heads=4, layers=2, bound_hidden=32, cost=None, read_hidden=64):
+    def __init__(self, phi_dim=200, d=64, heads=4, layers=2, bound_hidden=32, cost=None, read_hidden=64, latency_hidden=0):
         super().__init__()
         self.config = {"phi_dim": phi_dim, "d": d, "heads": heads, "layers": layers, "bound_hidden": bound_hidden,
-                       "cost": dict(cost) if cost else None, "read_hidden": read_hidden}
+                       "cost": dict(cost) if cost else None, "read_hidden": read_hidden, "latency_hidden": latency_hidden}
         self.bound = SoftBound(phi_dim, bound_hidden)
         self.value = ForestValue(phi_dim, d, heads, layers)
         self.cost = QLeverCost(**cost) if cost else None
         self.read = ReadHead(phi_dim, read_hidden) if cost else None
+        self.latency = LatencyHead(phi_dim, latency_hidden) if cost and latency_hidden else None
         self.register_buffer("mean", torch.zeros(phi_dim))
         self.register_buffer("std", torch.ones(phi_dim))
+        self.exclude_result = False      # True: V = W, the remaining joins WITHOUT the final result (paid by every plan)
 
     def standardise(self, phi):
         return (phi - self.mean) / self.std
@@ -276,9 +299,12 @@ class ForestPlanner(nn.Module):
         W, h = self.value(tokens, pad, adj, query, return_hidden=True)
         if w_shift is not None:
             W = W + w_shift(h)
-        v = torch.logaddexp(lq, W)
-        v = torch.where(k == 2, lq, v)
-        v = torch.where(k <= 1, torch.full_like(v, NEG), v)
+        if self.exclude_result:          # rank by cost so far + W*: the final result is the same for every plan
+            v = torch.where(k <= 2, torch.full_like(W, NEG), W)
+        else:
+            v = torch.logaddexp(lq, W)
+            v = torch.where(k == 2, lq, v)
+            v = torch.where(k <= 1, torch.full_like(v, NEG), v)
         return (v, W, h) if return_hidden else v
 
     def save(self, path, extra=None):
@@ -302,10 +328,11 @@ def sort_log(l):
     return ln + torch.log((ln / math.log(2)).clamp(min=1.0))
 
 
-def join_cost(net, l2, la, lb, lazy_a, lazy_b, ra, rb, sort_a, sort_b):
+def join_cost(net, l2, la, lb, lazy_a, lazy_b, ra, rb, sort_a, sort_b, phi_a=None, phi_b=None):
     """log c^(U) [M] of joins U = A |><| B (module text, part 4): l''(U) for C_out (net.cost None); with a QLeverCost
     the logsumexp of log out + l''(U), log read + ra / rb (r^ of A read against B / of B against A) where A / B is
-    a lazily read pattern, log sort + log(n log2 n) from l''(A) / l''(B) where that operand is sorted first."""
+    a lazily read pattern, log sort + log(n log2 n) from l''(A) / l''(B) where that operand is sorted first; with a
+    latency head (net.latency) plus its learned correction d(A, B) (phi_a, phi_b: the operands' standardised phi)."""
     c = net.cost
     if c is None:
         return l2
@@ -314,7 +341,10 @@ def join_cost(net, l2, la, lb, lazy_a, lazy_b, ra, rb, sort_a, sort_b):
              torch.where(lazy_a, ra + _log_weight(c.read), neg), torch.where(lazy_b, rb + _log_weight(c.read), neg),
              torch.where(sort_a, sort_log(la) + _log_weight(c.sort), neg),
              torch.where(sort_b, sort_log(lb) + _log_weight(c.sort), neg)]
-    return torch.logsumexp(torch.stack(terms), 0)
+    out = torch.logsumexp(torch.stack(terms), 0)
+    if getattr(net, "latency", None) is not None and phi_a is not None:
+        out = out + net.latency(phi_a, phi_b, la, lb, l2, lazy_a, lazy_b, sort_a, sort_b)
+    return out
 
 
 def operand_reads(net, phi_a, phi_b, la, lb):
@@ -564,8 +594,9 @@ def network_steps(net: ForestPlanner, items, encode_many=None, hidden=False):
     l2, _ = net.bound(lt[ru], cl_a, cl_b, g["fa"], g["fb"], phi_u, g["size"])
     c_u = l2
     if qcost:
-        ra, rb = operand_reads(net, net.standardise(phi[g["crow_a"]]), net.standardise(phi[g["crow_b"]]), cl_a, cl_b)
-        c_u = join_cost(net, l2, cl_a, cl_b, g["lazy_a"], g["lazy_b"], ra, rb, g["sort_a"], g["sort_b"])
+        pa, pb = net.standardise(phi[g["crow_a"]]), net.standardise(phi[g["crow_b"]])
+        ra, rb = operand_reads(net, pa, pb, cl_a, cl_b)
+        c_u = join_cost(net, l2, cl_a, cl_b, g["lazy_a"], g["lazy_b"], ra, rb, g["sort_a"], g["sort_b"], pa, pb)
     cost_u = torch.logaddexp(c_u, torch.logaddexp(g["cc_a"], g["cc_b"]))
     V = torch.full_like(l2, NEG)
     hv = None
@@ -596,9 +627,9 @@ def network_steps(net: ForestPlanner, items, encode_many=None, hidden=False):
             jq = cv2[:, 0] & cv2[:, 1]
             sq = (cs2 >= 0) & (cs2 != jq[:, None])
             lz = ((cm2 & (cm2 - 1)) == 0) & (l2c >= math.log1p(net.cost.lazy_rows))
-            r0, r1 = operand_reads(net, net.standardise(phi[crow_old[pos, 0]]), net.standardise(phi[pick(ru)[pos]]),
-                                   l2c[:, 0], l2c[:, 1])
-            Vv[pos] = join_cost(net, lq[pos], l2c[:, 0], l2c[:, 1], lz[:, 0], lz[:, 1], r0, r1, sq[:, 0], sq[:, 1])
+            p0, p1 = net.standardise(phi[crow_old[pos, 0]]), net.standardise(phi[pick(ru)[pos]])
+            r0, r1 = operand_reads(net, p0, p1, l2c[:, 0], l2c[:, 1])
+            Vv[pos] = join_cost(net, lq[pos], l2c[:, 0], l2c[:, 1], lz[:, 0], lz[:, 1], r0, r1, sq[:, 0], sq[:, 1], p0, p1)
         if sel is None:
             V = Vv
         else:
@@ -885,7 +916,7 @@ def beam_plan(net: ForestPlanner, ctx: QueryContext, width: int, all_trees=False
 # --- training data -------------------------------------------------------------------------------------------
 
 def build_query_data(n, neighbour_masks, patterns, degrees, plans, counts, failed_count, sizes=None, reads=None,
-                     cost=None, beam=None, per_forest=1):
+                     cost=None, beam=None, per_forest=1, censored=False, l1_exclude=(), latency=None):
     """The CPU tensors of one counted query for forward_batch: every subtree of the plans and of their candidate
     merges is a NODE (l'' depends on how a set was built); every forest on a plan is a STATE, with its candidate
     merges and their child forests (FORESTS = states and children, deduplicated). counts: {mask: count or None
@@ -894,7 +925,14 @@ def build_query_data(n, neighbour_masks, patterns, degrees, plans, counts, faile
     sizes (rows per pattern) and reads ({(other operand mask, pattern index): rows read or None}); every node with a
     lazily read pattern operand carries that read (log1p, nan unknown) for the l1_read loss. beam: {"width": k,
     "kept": beam_plans' kept of one group (per step its forests' component trees)} adds the beam loss's pools
-    (module text), with b = per_forest."""
+    (module text), with b = per_forest.
+    censored: a failed count is a lower bound (count >= failed_count), not a value. g_true / q_true are then LOWER
+    bounds (failed joins at failed_count) and g_up / q_up UPPER bounds: the cheapest completion through exact counts
+    only (nan: none). Where both are equal the target is exact. Without censoring (or without a failed count) g_up and
+    q_up equal g_true and q_true. C_out only.
+    l1_exclude: masks whose counts are not L1 targets of the raw estimates (l1_raw); they still define the true costs.
+    latency (QLever cost): {work_function.latency_key: measured execution time in the cost's rows}: a measured join
+    costs its measured time (in the true join costs and G) and carries it (log) as the l1_latency label."""
     touch_s, touch_o, fan = pattern_fanouts(patterns, degrees)
     var_masks = variable_masks(patterns)
     nodes: dict = {}
@@ -965,6 +1003,7 @@ def build_query_data(n, neighbour_masks, patterns, degrees, plans, counts, faile
     node_failed = torch.tensor([r[1] >= 0 and r[0] in counts and counts[r[0]] is None for r in node_rows])
     node_lazy = torch.zeros(N, dtype=torch.bool)
     read1, read2 = torch.full((N,), math.nan), torch.full((N,), math.nan)
+    lat_true = torch.full((N,), math.nan)
     if cost is None:
         stitch = bushy.StitchTable(list(true_of), true_of)
         sorted_by = None
@@ -972,7 +1011,8 @@ def build_query_data(n, neighbour_masks, patterns, degrees, plans, counts, faile
     else:
         assert sizes is not None, "a QLever cost needs the patterns' sizes"
         reads = {k: v for k, v in (reads or {}).items() if v is not None}
-        stitch = WorkStitchTable(list(true_of), true_of, sizes, var_masks, reads, cost)
+        latency = latency or {}
+        stitch = WorkStitchTable(list(true_of), true_of, sizes, var_masks, reads, cost, latency)
         node_lazy = torch.tensor([r[1] < 0 and sizes[r[0].bit_length() - 1] >= cost.lazy_rows for r in node_rows])
         sorted_by = {}
         join_true = torch.full((N,), math.nan)
@@ -983,13 +1023,17 @@ def build_query_data(n, neighbour_masks, patterns, degrees, plans, counts, faile
             for c, other, out in ((c1, m2, read1), (c2, m1, read2)):
                 if node_lazy[c] and (other, node_rows[c][0].bit_length() - 1) in reads:
                     out[j] = math.log1p(reads[(other, node_rows[c][0].bit_length() - 1)])
+            sorts = [node_rows[c][1] >= 0 and node_jv[c] != node_jv[j] for c in (c1, c2)]
+            measured = latency.get(latency_key(m1, m2, sorts[0], sorts[1])) if latency else None
+            if measured is not None:
+                lat_true[j] = math.log(max(measured, 1e-9))
             if m not in true_of:
                 continue
             operands = [(node_rows[c][0], math.expm1(true_of[node_rows[c][0]]) if node_rows[c][0] in true_of else None,
-                         node_rows[c][1] >= 0 and node_jv[c] != node_jv[j]) for c in (c1, c2)]
-            w = join_work(cost, math.exp(true_of[m]), operands, reads, sizes)
+                         sort) for c, sort in zip((c1, c2), sorts)]
+            w = measured if measured is not None else join_work(cost, math.exp(true_of[m]), operands, reads, sizes)
             if w is not None:
-                join_true[j] = math.log(w)
+                join_true[j] = math.log(max(w, 1e-9))
 
     def cost_to_go(ids):
         masks = [node_rows[i][0] for i in ids]
@@ -1060,17 +1104,31 @@ def build_query_data(n, neighbour_masks, patterns, degrees, plans, counts, faile
             pool_on += on
             pool_k.append(1 if forest_rows[children[0]] and len(forest_rows[children[0]]) == 1 else int(beam["width"]))
             n_pools += 1
+    g_up, q_up = g_true.clone(), q_true.clone()
+    if censored and any(v is None for v in counts.values()):
+        if cost is not None:
+            raise ValueError("censored targets: C_out only")
+        exact_of = {m: math.log1p(v) for m, v in counts.items() if v is not None}
+        stitch_up = bushy.StitchTable(list(exact_of), exact_of)
+        for f, ids in enumerate(forest_rows):
+            if not math.isnan(float(g_true[f])):
+                g = stitch_up.cost_to_go([node_rows[i][0] for i in ids])
+                g_up[f] = NEG if g == bushy.NEG_INF else (math.nan if g == math.inf else g)
+        join_up = [exact_of.get(r[0], math.nan) if r[1] >= 0 else math.nan for r in node_rows]
+        for j, (_, c, child) in enumerate(cand_rows):
+            ok = not math.isnan(join_up[c]) and not math.isnan(float(g_up[child]))
+            q_up[j] = float(torch.logaddexp(torch.tensor(join_up[c]), g_up[child])) if ok else math.nan
     state_forest = torch.tensor(sorted(states, key=states.get), dtype=torch.long)
-    raw_masks = [m for m in masks_needed if m & (m - 1) and m in counts]
+    raw_masks = [m for m in masks_needed if m & (m - 1) and m in counts and m not in l1_exclude]
     return {"n": n, "masks": torch.tensor(masks_needed, dtype=torch.long), "full": index[(1 << n) - 1],
             "node_mask": torch.tensor([index[r[0]] for r in node_rows]), "node_c1": torch.tensor([r[1] for r in node_rows]),
             "node_c2": torch.tensor([r[2] for r in node_rows]), "node_height": torch.tensor([r[3] for r in node_rows]),
             "node_size": torch.tensor([bin(r[0]).count("1") / n for r in node_rows]), "fa": fa, "fb": fb,
             "node_true": node_true, "node_failed": node_failed, "node_join_true": join_true,
             "node_vars": torch.tensor(node_vars, dtype=torch.long), "node_jv": torch.tensor(node_jv, dtype=torch.long),
-            "node_lazy": node_lazy, "node_read1_true": read1, "node_read2_true": read2,
-            "forest_nodes": forest_nodes, "forest_adj": forest_adj, "forest_k": k, "g_true": g_true,
-            "state_forest": state_forest, "cand": cand, "q_true": q_true,
+            "node_lazy": node_lazy, "node_read1_true": read1, "node_read2_true": read2, "node_lat_true": lat_true,
+            "forest_nodes": forest_nodes, "forest_adj": forest_adj, "forest_k": k, "g_true": g_true, "g_up": g_up,
+            "state_forest": state_forest, "cand": cand, "q_true": q_true, "q_up": q_up,
             "pool_forest": torch.tensor(pool_forest, dtype=torch.long), "pool_index": torch.tensor(pool_index, dtype=torch.long),
             "pool_set": torch.tensor(pool_set, dtype=torch.long), "pool_on": torch.tensor(pool_on, dtype=torch.bool),
             "pool_k": torch.tensor(pool_k, dtype=torch.long),
@@ -1101,10 +1159,10 @@ def forward_batch(net: ForestPlanner, parts, phi, l, device, tau, stop_gradient=
     off_m = off_n = off_f = off_s = 0
     width = max(p["n"] for p in parts)
     node_keys = ("node_height", "node_size", "fa", "fb", "node_true", "node_failed", "node_join_true", "node_vars",
-                 "node_jv", "node_lazy", "node_read1_true", "node_read2_true")
+                 "node_jv", "node_lazy", "node_read1_true", "node_read2_true", "node_lat_true")
     cat = {key: [] for key in ("node_mask", "node_c1", "node_c2", *node_keys,
-                               "forest_nodes", "forest_adj", "forest_k", "g_true", "forest_q",
-                               "state_forest", "cand", "q_true", "raw_index", "raw_true", "raw_failed", "forest_n",
+                               "forest_nodes", "forest_adj", "forest_k", "g_true", "g_up", "forest_q",
+                               "state_forest", "cand", "q_true", "q_up", "raw_index", "raw_true", "raw_failed", "forest_n",
                                "forest_full_true", "raw_part", "node_part", "forest_part", "state_part",
                                "pool_forest", "pool_index", "pool_set", "pool_on", "pool_k", "pool_b", "pool_part")}
     off_p = off_set = 0
@@ -1114,7 +1172,9 @@ def forward_batch(net: ForestPlanner, parts, phi, l, device, tau, stop_gradient=
         cat["node_c1"].append(torch.where(p["node_c1"] >= 0, p["node_c1"] + off_n, p["node_c1"]))
         cat["node_c2"].append(torch.where(p["node_c2"] >= 0, p["node_c2"] + off_n, p["node_c2"]))
         for key in (*node_keys, "forest_k", "g_true", "q_true", "raw_true", "raw_failed", "pool_on", "pool_k", "pool_b"):
-            cat[key].append(p[key])
+            cat[key].append(p[key] if key in p else torch.full((N,), math.nan))     # parts built before latency labels
+        cat["g_up"].append(p.get("g_up", p["g_true"]))     # parts built before the censored targets: exact
+        cat["q_up"].append(p.get("q_up", p["q_true"]))
         cat["pool_forest"].append(p["pool_forest"] + off_f)
         cat["pool_index"].append(p["pool_index"] + off_p)
         cat["pool_set"].append(p["pool_set"] + off_set)
@@ -1169,9 +1229,10 @@ def forward_batch(net: ForestPlanner, parts, phi, l, device, tau, stop_gradient=
             jv = b["node_jv"][idx]
             sort1 = (b["node_jv"][c1] >= 0) & (b["node_jv"][c1] != jv)
             sort2 = (b["node_jv"][c2] >= 0) & (b["node_jv"][c2] != jv)
-            r1, r2 = operand_reads(net, _take(phi_std, b["node_mask"][c1]), _take(phi_std, b["node_mask"][c2]),
-                                   _take(l2, c1), _take(l2, c2))
-            ju = join_cost(net, lu, _take(l2, c1), _take(l2, c2), b["node_lazy"][c1], b["node_lazy"][c2], r1, r2, sort1, sort2)
+            p1, p2 = _take(phi_std, b["node_mask"][c1]), _take(phi_std, b["node_mask"][c2])
+            r1, r2 = operand_reads(net, p1, p2, _take(l2, c1), _take(l2, c2))
+            ju = join_cost(net, lu, _take(l2, c1), _take(l2, c2), b["node_lazy"][c1], b["node_lazy"][c2], r1, r2, sort1, sort2,
+                           p1, p2)
             read1, read2 = read1.index_put((idx,), r1), read2.index_put((idx,), r2)
         jc = jc.index_put((idx,), ju)
         cost = cost.index_put((idx,), torch.logaddexp(ju, torch.logaddexp(_take(cost, c1), _take(cost, c2))))
@@ -1201,10 +1262,10 @@ def forward_batch(net: ForestPlanner, parts, phi, l, device, tau, stop_gradient=
             jq = b["node_vars"][n0] & b["node_vars"][n1]
             s0 = (b["node_jv"][n0] >= 0) & (b["node_jv"][n0] != jq)
             s1 = (b["node_jv"][n1] >= 0) & (b["node_jv"][n1] != jq)
-            r0, r1 = operand_reads(net, _take(phi_std, b["node_mask"][n0]), _take(phi_std, b["node_mask"][n1]),
-                                   _take(l2, n0), _take(l2, n1))
+            p0, p1 = _take(phi_std, b["node_mask"][n0]), _take(phi_std, b["node_mask"][n1])
+            r0, r1 = operand_reads(net, p0, p1, _take(l2, n0), _take(l2, n1))
             final = join_cost(net, _take(lq, two), _take(l2, n0), _take(l2, n1), b["node_lazy"][n0], b["node_lazy"][n1],
-                              r0, r1, s0, s1)
+                              r0, r1, s0, s1, p0, p1)
             V = V.index_put((two,), final)
     b["W"] = W
     if hidden:
@@ -1267,9 +1328,18 @@ def _beam_pairs(score, pool, sets, on, k_of, b_of):
     return np.array(stars, dtype=np.int64), np.array(comps, dtype=np.int64), n_pools, survived
 
 
-def losses(out, tau, weights=None):
+def losses(out, tau, weights=None, censored=None):
     """{l1_raw, l1_bound, value, w, plan, floor, consistency, l1_read, beam} means (0 when empty) and coverage
-    counts. weights [P]: per query (part) of the batch, each term a weighted mean over its rows (None: all 1)."""
+    counts. weights [P]: per query (part) of the batch, each term a weighted mean over its rows (None: all 1).
+    censored (parts built with build_query_data(censored=True)): {"card": "strict" | "laplace", "scale": s,
+    "margin": m}. A failed count is the lower bound y = log1p(b):
+      card strict    relu(y - l)                                    (also without `censored`)
+      card laplace   s (y - l) / s below y; -s log(2 - exp((y - l) / s)) above: the negative log-likelihood of
+                     "X >= y" for X ~ Laplace(l, s) (the censored counterpart of L1), shifted to 0 at l = y; the
+                     gradient is that of L1 below y and fades out above it
+      value          relu(log G_low - V) + relu(V - log G_up): the interval G_low <= G <= G_up (exact: |V - log G|)
+      plan           a candidate without an exact Q costs max(Q_low, the state's best exact Q + m): at least m worse
+                     than the best known continuation (m = log k, k the plan executions' timeout multiplier)"""
     zero = out["l"].sum() * 0
     res = {}
 
@@ -1281,13 +1351,27 @@ def losses(out, tau, weights=None):
         w = weights[part]
         return (x * w).sum() / w.sum().clamp(min=1e-12)
 
+    card = (censored or {}).get("card", "strict")
+    scale = float((censored or {}).get("scale", 1.0))
+
     def l1(est, true, failed, part):
-        return mean(torch.where(failed, torch.relu(true - est), (est - true).abs()), part)
+        if card == "laplace":
+            d = (true - est) / scale
+            below = -scale * torch.log(2 - torch.exp(d.clamp(max=0.0)))
+            bound = torch.where(d > 0, scale * d, below)
+        else:
+            bound = torch.relu(true - est)
+        return mean(torch.where(failed, bound, (est - true).abs()), part)
     res["l1_raw"] = l1(out["l"][out["raw_index"]], out["raw_true"], out["raw_failed"], out["raw_part"])
     known = ~torch.isnan(out["node_true"])
     res["l1_bound"] = l1(out["l2"][known], out["node_true"][known], out["node_failed"][known], out["node_part"][known])
     vk = ~torch.isnan(out["g_true"]) & (out["forest_k"] >= 3)
-    res["value"] = mean((out["V"][vk] - out["g_true"][vk]).abs(), out["forest_part"][vk])
+    if censored is not None:
+        V, low, up = out["V"][vk], out["g_true"][vk], out["g_up"][vk]
+        above = torch.where(torch.isnan(up), torch.zeros_like(V), torch.relu(V - torch.nan_to_num(up)))
+        res["value"] = mean(torch.relu(low - V) + above, out["forest_part"][vk])
+    else:
+        res["value"] = mean((out["V"][vk] - out["g_true"][vk]).abs(), out["forest_part"][vk])
     wk = ~torch.isnan(out["w_true"])
     res["w"] = mean((out["W"][wk] - out["w_true"][wk]).abs(), out["forest_part"][wk])
 
@@ -1298,6 +1382,14 @@ def losses(out, tau, weights=None):
     use = qk & (n_known[cand[:, 0]] >= 2)
     if bool(use.any()):
         seg, qh, qt = cand[use, 0], out["q_hat"][use], out["q_true"][use]
+        if censored is not None:                         # censored candidates: at least m above the best exact one
+            qu = out["q_up"][use]
+            exact = ~torch.isnan(qu) & ((qu - qt).abs() < 1e-6)
+            best_exact = torch.full((S,), math.inf, device=qt.device).scatter_reduce(
+                0, seg, torch.where(exact, qt, torch.full_like(qt, math.inf)), "amin")[seg]
+            floor = torch.where(torch.isfinite(best_exact), best_exact + float(censored.get("margin", 0.0)), qt)
+            qt = torch.where(exact, qt, torch.maximum(qt, floor))
+            res["censored_candidates"] = int((~exact).sum())
         best = torch.full((S,), math.inf, device=qt.device).scatter_reduce(0, seg, qt, "amin")
         has = torch.isfinite(best)
 
@@ -1326,6 +1418,13 @@ def losses(out, tau, weights=None):
         rows_r.append(out["node_part"][known_r]), est_r.append(est[known_r]), true_r.append(out[f"node_read{side}_true"][known_r])
     res["l1_read"] = mean((torch.cat(est_r) - torch.cat(true_r)).abs(), torch.cat(rows_r))
     res["read_labels"] = int(sum(len(r) for r in rows_r))
+    # measured join execution times (latency labels): the join's cost c^ (with the latency head) against them
+    if "node_lat_true" in out:
+        known_t = ~torch.isnan(out["node_lat_true"]) & (out["node_height"] > 0)
+        res["l1_latency"] = mean((out["jc"][known_t] - out["node_lat_true"][known_t]).abs(), out["node_part"][known_t])
+        res["latency_labels"] = int(known_t.sum())
+    else:
+        res["l1_latency"], res["latency_labels"] = zero, 0
 
     # the beam loss over the pools of traced beams
     res["beam"], res["pools"], res["pools_kept"] = zero, 0, 0

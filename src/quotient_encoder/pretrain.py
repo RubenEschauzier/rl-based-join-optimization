@@ -1,0 +1,218 @@
+"""Pretraining of the quotient factor-graph encoder with the dual-stream TET, end to end.
+
+    python -m src.quotient_encoder.pretrain --config experiments/experiment_configs/quotient_encoder/<config>.yaml
+    python -m src.quotient_encoder.pretrain --config ... --resume <experiment directory>
+
+Same examples, loss and schedule as the E8f dstet pretraining (src/pretrain_procedure.py with
+censored_loss and sub-query labels): every full training query plus a fresh `subquery_fraction` of the
+counted sub-queries per epoch, censored L1, ReduceLROnPlateau(0.5, patience 3) on the full-query
+validation loss, gradient clipping. Validation: full queries (val_loss, q-error percentiles) and the
+same fixed sample of validation sub-queries (val_sub_*).
+
+Per epoch, epoch-<i>/model/ holds encoder.pt, embedding_model.pt, head_cardinality.pt and joint.pt
+(the joint model's own layers); train_progress.json is the per-epoch history.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch_geometric.loader import DataLoader
+
+from src.datastructures.query_cardinality_dataset import QueryCardinalityDataset
+from src.datastructures.subquery_training import (EXACT, EpochSampler, LEFT, SUBQUERY_FIELDS, censored_l1,
+                                                  subquery_metrics)
+from src.models.model_instantiator import ModelFactory
+from src.quotient_encoder.data import QuotientExamples
+from src.quotient_encoder.joint_model import JointQuotientEstimator
+from src.quotient_encoder.model import QuotientFactorEncoder
+from src.utils.training_utils.training_tracking import TrainSummary
+from src.utils.training_utils.utils import q_error_fn
+
+FIELDS = [("train_loss", "min"), ("val_loss", "min"), ("val_mean_q_error", "min"), ("val_median_q_error", "min"),
+          ("val_p90_q_error", "min"), ("val_p95_q_error", "min"), ("val_p99_q_error", "min"),
+          ("epoch_seconds", "none")] + SUBQUERY_FIELDS
+
+
+def cardinality(outputs):
+    for o in outputs:
+        if o["output_type"] == "cardinality":
+            return o["output"].view(-1)
+    raise ValueError("the decoder has no cardinality head")
+
+
+def build_model(cfg, device):
+    enc_cfg, joint_cfg = cfg["encoder"], cfg["joint"]
+    encoder = QuotientFactorEncoder(cfg["index"]["directory"], hidden=enc_cfg["hidden"], layers=enc_cfg["layers"],
+                                    super_feature_moments=enc_cfg["super_feature_moments"],
+                                    checkpoint=enc_cfg.get("checkpoint", False))
+    decoder = ModelFactory(cfg["model_config"]).load_gine_conv()
+    model = JointQuotientEstimator(encoder, decoder, mode=joint_cfg["mode"], embed_slice=joint_cfg["embed_slice"],
+                                   use_pair_stats=joint_cfg["use_pair_stats"], use_qc_edge=joint_cfg["use_qc_edge"],
+                                   pred_pairs_path=Path(cfg["index"]["directory"]) / "pred_pairs.npz")
+    model.to(device)
+    if not enc_cfg.get("incidence_on_gpu", True):            # keep the 1 GB incidence CSR in host memory
+        for name in ("inc_ptr", "inc_feat", "inc_super", "inc_moments"):
+            encoder._buffers[name] = encoder._buffers[name].cpu()
+    return model
+
+
+@torch.no_grad()
+def full_query_metrics(model, loader, device):
+    model.eval()
+    preds, ys = [], []
+    for batch in loader:
+        batch = batch.to(device)
+        preds.append(cardinality(model(batch)).cpu())
+        ys.append(batch.y.view(-1).cpu())
+    p, y = torch.cat(preds), torch.cat(ys)
+    censor = torch.where(y == 0, torch.full_like(y, LEFT, dtype=torch.long), torch.full_like(y, EXACT, dtype=torch.long))
+    q = q_error_fn(torch.expm1(p.clamp(max=80.0)), y).view(-1).numpy()
+    pct = np.percentile(q, [50, 90, 95, 99])
+    return {"val_loss": float(censored_l1(p, y, censor)), "val_mean_q_error": float(q.mean()),
+            "val_median_q_error": float(pct[0]), "val_p90_q_error": float(pct[1]),
+            "val_p95_q_error": float(pct[2]), "val_p99_q_error": float(pct[3])}
+
+
+def save_epoch(directory, model, summary, epoch):
+    model_dir = Path(directory) / f"epoch-{epoch}" / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    states = model.state_dicts()
+    torch.save(states["encoder"], model_dir / "encoder.pt")
+    torch.save(model.decoder.embedding_model.state_dict(), model_dir / "embedding_model.pt")
+    for head_type, head in zip(model.decoder.head_types, model.decoder.heads):
+        torch.save(head.state_dict(), model_dir / f"head_{head_type}.pt")
+    torch.save(states["joint"], model_dir / "joint.pt")
+    best, per_epoch = summary.summary()
+    with open(Path(directory) / "train_progress.json", "w") as f:
+        json.dump(per_epoch, f, indent=2, sort_keys=True)
+    with open(model_dir.parent / "best_values.json", "w") as f:
+        json.dump(best, f, indent=2, sort_keys=True)
+
+
+def load_epoch(model, model_dir, device):
+    model_dir = Path(model_dir)
+    model.encoder.load_state_dict(torch.load(model_dir / "encoder.pt", map_location=device), strict=False)
+    model.decoder.embedding_model.load_state_dict(torch.load(model_dir / "embedding_model.pt", map_location=device))
+    for head_type, head in zip(model.decoder.head_types, model.decoder.heads):
+        head.load_state_dict(torch.load(model_dir / f"head_{head_type}.pt", map_location=device))
+    model.load_state_dict(torch.load(model_dir / "joint.pt", map_location=device), strict=False)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--resume", default=None, help="experiment directory to continue")
+    parser.add_argument("--max-train", type=int, default=None, help="smoke test: first N training queries")
+    parser.add_argument("--max-steps", type=int, default=None, help="smoke test: steps per epoch")
+    parser.add_argument("--epochs", type=int, default=None, help="override training.n_epoch")
+    args = parser.parse_args()
+    with open(args.config) as f:
+        cfg = yaml.safe_load(f)
+    tr = cfg["training"]
+    if args.epochs:
+        tr["n_epoch"] = args.epochs
+    seed = tr.get("seed", 0)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    start = time.perf_counter()
+    model = build_model(cfg, device)
+    print(f"[qf] model on {device}: encoder {sum(p.numel() for p in model.encoder.parameters()):,} params, "
+          f"decoder {sum(p.numel() for p in model.decoder.parameters()):,}, "
+          f"joint {sum(p.numel() for n, p in model.named_parameters() if not n.startswith(('encoder.', 'decoder.'))):,}"
+          f" ({time.perf_counter() - start:.0f}s)", flush=True)
+
+    data = cfg["data"]
+    to_load = args.max_train
+    train_dataset = QueryCardinalityDataset(root=data["dataset_train"], featurizer=None, to_load=to_load)
+    val_dataset = QueryCardinalityDataset(root=data["dataset_val"], featurizer=None)
+    if args.max_train:
+        train_dataset = train_dataset[:args.max_train]
+        val_dataset = val_dataset[:max(args.max_train // 5, 50)]
+    ids = dict(predicate_iris=model.encoder.predicate_iris, n_entities=model.encoder.n_entities)
+    examples = QuotientExamples(train_dataset, data["subquery_labels_train"], censored=True, **ids)
+    # one example set over the validation split: full queries first, then the sub-queries (the same
+    # 20k-sub-query sample as E8f, which drew it from the sub-queries alone with the same seed)
+    val_examples = QuotientExamples(val_dataset, data["subquery_labels_val"], include_full=True, censored=True, **ids)
+    n_full = val_examples.n_full
+    keep = np.random.default_rng(0).permutation(val_examples.n_sub)[:tr["subquery_val_examples"]] + n_full
+    full_val = DataLoader(torch.utils.data.Subset(val_examples, list(range(n_full))), batch_size=256)
+    sub_val = DataLoader(torch.utils.data.Subset(val_examples, keep.tolist()), batch_size=512)
+    print(f"[qf] train {examples.n_full:,} full + {examples.n_sub:,} sub-queries "
+          f"({tr['subquery_fraction']:.0%} per epoch); val {n_full:,} full + {len(keep):,} sub-queries "
+          f"({time.perf_counter() - start:.0f}s)", flush=True)
+
+    encoder_params = list(model.encoder.parameters())
+    encoder_ids = {id(p) for p in encoder_params}
+    rest = [p for p in model.parameters() if id(p) not in encoder_ids]
+    groups = [{"params": rest, "lr": tr["lr"]}, {"params": encoder_params, "lr": tr.get("encoder_lr", tr["lr"])}]
+    optimizer = (torch.optim.AdamW(groups, weight_decay=tr["weight_decay"]) if tr.get("weight_decay")
+                 else torch.optim.Adam(groups))
+    scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3, threshold=1e-2,
+                                  threshold_mode="rel", min_lr=1e-6)
+
+    summary = TrainSummary(FIELDS)
+    start_epoch = 0
+    if args.resume:
+        directory = Path(args.resume)
+        with open(directory / "train_progress.json") as f:
+            previous = json.load(f)
+        start_epoch = len(previous["val_loss"])
+        load_epoch(model, directory / f"epoch-{start_epoch - 1}" / "model", device)
+        for epoch in range(start_epoch):
+            summary.update({k: v[epoch] for k, v in previous.items()}, epoch)
+        print(f"[qf] resuming {directory} at epoch {start_epoch} (fresh optimizer)", flush=True)
+    else:
+        directory = Path(tr["output_root"]) / f"{tr['name']}-{datetime.now().strftime('%d-%m-%Y-%H-%M-%S')}"
+        directory.mkdir(parents=True)
+        with open(directory / "config.yaml", "w") as f:
+            yaml.safe_dump(cfg, f)
+
+    loader = DataLoader(examples, batch_size=tr["batch_size"],
+                        sampler=EpochSampler(examples, tr["subquery_fraction"], seed=seed + start_epoch),
+                        num_workers=tr["num_workers"], persistent_workers=tr["num_workers"] > 0)
+    params = list(model.parameters())
+    for epoch in range(start_epoch, tr["n_epoch"]):
+        t0 = time.perf_counter()
+        model.train()
+        losses = []
+        for step, batch in enumerate(loader):
+            if args.max_steps and step >= args.max_steps:
+                break
+            batch = batch.to(device)
+            optimizer.zero_grad()
+            loss = censored_l1(cardinality(model(batch)), batch.y.view(-1), batch.censor.view(-1))
+            loss.backward()
+            if tr.get("grad_clip"):
+                torch.nn.utils.clip_grad_norm_(params, tr["grad_clip"])
+            optimizer.step()
+            losses.append(loss.item())
+            if step % 1000 == 0:
+                print(f"[qf] epoch {epoch} step {step} loss {np.mean(losses[-1000:]):.4f} "
+                      f"({time.perf_counter() - t0:.0f}s)", flush=True)
+        values = {"train_loss": float(np.mean(losses))}
+        values.update(full_query_metrics(model, full_val, device))
+        values.update(subquery_metrics(model, sub_val, device, lambda m, b: cardinality(m(b.clone().to(device)))))
+        values["epoch_seconds"] = time.perf_counter() - t0
+        scheduler.step(values["val_loss"])
+        summary.update(values, epoch)
+        save_epoch(directory, model, summary, epoch)
+        print(f"[qf] epoch {epoch}: " + ", ".join(f"{k} {v:.4g}" for k, v in values.items())
+              + f", lr {optimizer.param_groups[0]['lr']:.2g}", flush=True)
+    print(f"[qf] done -> {directory}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -237,21 +237,28 @@ def estimate_and_plan(model, q, device, widths, explore_plans=0, explore_sigma=0
     return plans, evaluations
 
 
-def query_loss(model_out, q, family, counts, tau, device, bound):
+def query_loss(model_out, q, family, counts, tau, device, bound, failed_values=None):
     """(L1 term summed, number of L1 terms, plan loss or None, its floor or None) of one query, from the
-    model's estimates `model_out` (aligned with the family structure's masks). A failed (None) count is
-    `bound`: a one-sided L1 (only estimates below it) and its cost in the plans. The floor is the plan
+    model's estimates `model_out` (aligned with the family structure's masks). The L1 is censored as
+    the pretraining loss (subquery_training.censored_l1): a failed (None) count is `bound` (or its
+    `failed_values` entry, e.g. an imputed count that is known to be a lower bound): a one-sided L1
+    (only estimates below it) and its cost in the plans; an empty result (count 0) is one-sided too
+    (any estimate <= 0 is right). The soft DP plans with the estimates clamped at 0 (a negative
+    estimate of an empty subset is a cardinality of 0, not a negative log cost). The floor is the plan
     loss with the true counts as the estimates (no gradient)."""
     structure, masks = family
+    failed_values = failed_values or {}
     failed = torch.tensor([counts.get(m, 0) is None for m in masks], device=device)
-    true = torch.tensor([math.log1p(bound if counts.get(m, 0) is None else counts.get(m, 0)) for m in masks],
-                        device=device, dtype=model_out.dtype)
+    true = torch.tensor([math.log1p(failed_values.get(m, bound) if counts.get(m, 0) is None else counts.get(m, 0))
+                         for m in masks], device=device, dtype=model_out.dtype)
     joins = ~structure.singleton
-    error = torch.where(failed, torch.relu(true - model_out), (model_out - true).abs())
+    empty = (true == 0) & ~failed
+    error = torch.where(failed, torch.relu(true - model_out),
+                        torch.where(empty, torch.relu(model_out), (model_out - true).abs()))
     l1 = error[joins].sum()
     if structure.full < 0:
         return l1, int(joins.sum()), None, None
-    _, log_p = soft_dp.soft_dp(structure, model_out, tau)
+    _, log_p = soft_dp.soft_dp(structure, model_out.clamp(min=0.0), tau)
     expected = soft_dp.expected_log_cost(structure, soft_dp.plan_marginals(structure, log_p), true)
     with torch.no_grad():
         best = soft_dp.soft_dp(structure, true, 0.0)[0][structure.full]

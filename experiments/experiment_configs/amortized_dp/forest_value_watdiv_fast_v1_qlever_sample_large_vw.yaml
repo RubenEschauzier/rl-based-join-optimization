@@ -1,0 +1,19 @@
+# forest_value_watdiv_fast_v1_qlever_sampling_vw.yaml with sampling for every LARGE query, not only the failed ones:
+# a training query whose largest pretraining label has >= large_rows rows (63% of the training queries at 1e7) has its
+# plans executed sampled at once, with samplers wherever the model estimates a join above budget_rows (joins below
+# stay exact). The count memo is off, so the labels come from this run's own executions (exact or sampled); it is
+# read only to check the trusted sampled labels against exact counts (the accuracy side of the trade-off).
+#   python -m src.supervised_value_estimation.amortized_dp.online.train_forest_value \
+#     --config-name forest_value_watdiv_fast_v1_qlever_sample_large_vw.yaml
+defaults:
+  - forest_value_watdiv_fast_v1_qlever_sampling_vw
+  - _self_
+
+online:
+  count_memo: none
+  plan_counting:
+    sampling:
+      select: large          # failed (the generator's failed queries + earlier failed executions) | large | all
+      large_rows: 1.0e7      # select large: the query's largest pretraining label
+      budget_rows: 1.0e6     # a sampler wherever a join is estimated above this many rows
+      check_memo: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/count_memo.pkl

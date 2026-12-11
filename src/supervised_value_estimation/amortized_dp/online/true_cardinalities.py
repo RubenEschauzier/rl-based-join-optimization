@@ -35,6 +35,18 @@ def count_query(triple_patterns, mask):
     return f"SELECT (COUNT(*) AS ?count) WHERE {{ {body} }}"
 
 
+def eviction_query(session, endpoint):
+    """The dummy query of --evict dummy: COUNT of { <s> ?p ?o } for some subject of the endpoint's data. It computes a
+    small scan (a few ms) whose result replaces QLever's cached one, and a variable predicate never occurs in the
+    workload, so no measured query can reuse it."""
+    r = session.post(endpoint, data="SELECT ?s WHERE { ?s ?p ?o . } LIMIT 1", timeout=60,
+                     headers={"Accept": "application/sparql-results+json", "Content-Type": "application/sparql-query"})
+    r.raise_for_status()
+    binding = r.json()["results"]["bindings"][0]["s"]
+    subject = f"<{binding['value']}>" if binding["type"] == "uri" else f"_:{binding['value']}"
+    return f"SELECT (COUNT(*) AS ?c) WHERE {{ {subject} ?p ?o . }}"
+
+
 def count_on_endpoint(session, endpoint, query, timeout_s):
     response = session.post(endpoint, params={"timeout": f"{int(timeout_s)}s"}, data=query,
                             headers={"Accept": "application/sparql-results+json",
@@ -75,8 +87,8 @@ class ReadTask:
 
 
 def run_task(session, endpoint, query, timeout_s):
-    """A count string -> rows; a ReadTask -> its reads."""
-    if isinstance(query, ReadTask):
+    """A count string -> rows; a task object (ReadTask: its reads, plan_counting.PlanTask: its execution) -> its run."""
+    if not isinstance(query, str):
         return query.run(session, endpoint, timeout_s)
     return count_on_endpoint(session, endpoint, query, timeout_s)
 

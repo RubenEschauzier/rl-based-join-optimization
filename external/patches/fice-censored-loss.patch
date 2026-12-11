@@ -1,0 +1,102 @@
+diff --git a/fice/datasets.py b/fice/datasets.py
+index d762fec..17117ef 100644
+--- a/fice/datasets.py
++++ b/fice/datasets.py
+@@ -452,6 +452,7 @@ class NTQueries(InMemoryDataset):
+             edge_embedding_indices=edge_embedding_indices,
+             type=self.query_type,
+             query_set_name=query_set_name,
++            censored=torch.tensor([bool(query.get("censored", False))]),
+         )
+ 
+     def process(self):
+@@ -517,7 +518,7 @@ class NTRankingQueries(NTQueries):
+                 }]
+ 
+             for sq in subqueries:
+-                q = {"triples": sq["triples"], "y": sq["y"]}
++                q = {"triples": sq["triples"], "y": sq["y"], "censored": sq.get("censored", False)}
+                 data_item = self.process_query_single(
+                     q, query_set_name=self.dataset_name
+                 )
+diff --git a/scripts/train.py b/scripts/train.py
+index e496148..48d16de 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -440,6 +440,22 @@ def make_prepare_fn(config, neighbor_sampler, model_class):
+     return prepare
+ 
+ 
++def censored_mask(query_batch, device):
++    """Flags of censored examples (external/patches/fice-censored-loss.patch): y is a lower bound, not a count.
++    None when the query set carries no flags."""
++    flags = getattr(query_batch, "censored", None)
++    return None if flags is None else flags.to(device).view(-1).bool()
++
++
++def censored_smooth_l1(log_pred, log_true, censored):
++    """Their smooth L1; a censored example costs nothing when the prediction is at or above its lower bound."""
++    if censored is None:
++        return F.smooth_l1_loss(log_pred, log_true)
++    per = F.smooth_l1_loss(log_pred, log_true, reduction="none")
++    per = torch.where(censored & (log_pred >= log_true), torch.zeros_like(per), per)
++    return per.mean()
++
++
+ def pairwise_margin_ranking_loss(
+     log_pred,
+     log_true,
+@@ -450,6 +466,7 @@ def pairwise_margin_ranking_loss(
+     loss_type: str = "hinge",
+     size_exponent: float = 0.0,
+     top_strength: float = 0.0,
++    censored=None,
+ ):
+     """Weighted pairwise ranking loss over sibling sub-BGPs.
+ 
+@@ -503,6 +520,9 @@ def pairwise_margin_ranking_loss(
+         dt = t.unsqueeze(1) - t.unsqueeze(0)
+         dp = p.unsqueeze(1) - p.unsqueeze(0)
+         pair_mask = dt < 0
++        if censored is not None:
++            # (i, j) with t[i] < t[j] says y_i < y_j; a censored i is only a lower bound, so the order is unknown
++            pair_mask = pair_mask & ~censored[mask].unsqueeze(1)
+         pm = None
+         if prefix_mask is not None:
+             pm = prefix_mask[mask]
+@@ -602,7 +622,8 @@ def train_epoch(state: TrainingState):
+         log_true_cardinality = torch.log1p(true_cardinality)
+ 
+         # Compute loss
+-        base_loss = F.smooth_l1_loss(log_cardinality_pred, log_true_cardinality)
++        censored = censored_mask(query_batch, device)
++        base_loss = censored_smooth_l1(log_cardinality_pred, log_true_cardinality, censored)
+         loss = base_loss
+ 
+         cfg = state.training_context.config
+@@ -625,6 +646,7 @@ def train_epoch(state: TrainingState):
+                 loss_type=cfg.ranking_loss_type,
+                 size_exponent=cfg.ranking_size_weight_exponent,
+                 top_strength=cfg.ranking_top_weight_strength,
++                censored=censored,
+             )
+             loss = base_loss + cfg.ranking_loss_weight * ranking_term
+             ranking_term_val = float(ranking_term.detach().item())
+@@ -749,7 +771,8 @@ def evaluate_model(state: TrainingState, mode: Literal['validation', 'test'] = '
+             log_true_cardinality = torch.log1p(true_cardinality)
+ 
+             # Compute loss
+-            loss = F.smooth_l1_loss(log_cardinality_pred, log_true_cardinality)
++            censored = censored_mask(query_batch, device)
++            loss = censored_smooth_l1(log_cardinality_pred, log_true_cardinality, censored)
+ 
+             cfg = state.training_context.config
+             if getattr(cfg, "ranking_loss", False) and getattr(query_batch, "group_id", None) is not None:
+@@ -770,6 +793,7 @@ def evaluate_model(state: TrainingState, mode: Literal['validation', 'test'] = '
+                     loss_type=cfg.ranking_loss_type,
+                     size_exponent=cfg.ranking_size_weight_exponent,
+                     top_strength=cfg.ranking_top_weight_strength,
++                    censored=censored,
+                 )
+                 epoch_ranking_loss += float(ranking_term.item())
+                 num_ranking_batches += 1

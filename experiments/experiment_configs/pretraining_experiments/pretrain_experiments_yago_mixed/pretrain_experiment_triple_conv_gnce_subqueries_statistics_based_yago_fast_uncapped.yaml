@@ -1,0 +1,29 @@
+# GNCE-style features (rdf2vec + term occurrences + multiplicities, no HLL, no contextualizer) trained with sub-queries
+# and the censored loss exactly as our backbone (pretrain_experiment_triple_conv_hll_contextual_attention_subqueries_
+# statistics_based_yago_fast_uncapped.yaml): the fair GNCE baseline for planning, which needs sub-query estimates
+# (2026-12-07; the full-query-only GNCE had sub-query q-error p50 24, 2-pattern p50 307).
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+pretraining:
+  endpoint: "http://localhost:9000/"
+  dataset_train: "data/generated_queries/statistics_based_yago_fast_uncapped/gnce/dataset_train"
+  dataset_val: "data/generated_queries/statistics_based_yago_fast_uncapped/gnce/dataset_val"
+  embeddings: "data/rdf2vec_embeddings/statistics_based_yago_fast_uncapped/model_slim.json"
+  model_config: "experiments/model_configs/pretrain_model/t_cv_repr_exact_separate_head_own_embeddings_gnce.yaml"
+  occurrences_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/occurrences.json"
+  tp_cardinality_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/tp_cardinalities.json"
+  multiplicity_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/multiplicities.json"
+  feature_type: "predicate_edge"
+  n_epoch: 50
+  subquery_labels_train: "data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_train.json"
+  subquery_labels_val: "data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_val.json"
+  censored_loss: true
+  subquery_fraction: 0.35
+  num_workers: 1
+  batch_size: 64
+  seed: 0
+  lr: 0.0001
+  experiment_root_directory: "experiments/experiment_outputs/statistics_based_yago_fast_uncapped/pretrained_models"

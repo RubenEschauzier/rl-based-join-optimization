@@ -350,14 +350,10 @@ def feature_root(dataset_dir, features, root_name=None):
     return root
 
 
-def featurise(queries, dataset_dir, stats_dir, embedding_dir, features="hll", contextualizer=None, root_name=None,
-              rdf2vec_file="model.json"):
-    root = feature_root(dataset_dir, features, root_name)
-    splits = [root / name for name in SPLITS if (dataset_dir / name / "raw").is_dir()]
-    todo = [s for s in splits if not (s / "processed" / "processed_queries.pt").exists()]
-    if not todo:
-        print(f"[featurise] done: {[str(s / 'processed') for s in splits]}")
-        return
+def make_featurizer(queries, stats_dir, embedding_dir=None, features="hll", contextualizer=None,
+                    rdf2vec_file="model.json"):
+    """The featuriser of a feature version, after checking that every statistic of `queries` is precomputed.
+    hll_scalar needs no embedding directory."""
     occurrences, patterns = _load(stats_dir / "occurrences.json"), _load(stats_dir / "tp_cardinalities.json")
     multiplicities, hll = _load(stats_dir / "multiplicities.json"), _load(stats_dir / "hll_sketches.json")
     missing = {"occurrences": set(), "tp_cardinalities": set(), "multiplicities": set(), "hll": set()}
@@ -384,14 +380,26 @@ def featurise(queries, dataset_dir, stats_dir, embedding_dir, features="hll", co
         raise SystemExit(f"[featurise] statistics missing: { {k: len(v) for k, v in missing.items()} }")
     # gnce: the GNCE-style features (rdf2vec + term occurrences + predicate multiplicities), no HLL.
     feature_type = "predicate_edge" if features == "gnce" else f"predicate_edge_{features}"
+    vectors = (None if features == "hll_scalar"
+               else FeaturizeQueriesRdf2Vec.load_vectors(str(embedding_dir / rdf2vec_file)))
+    return load_featurizer(feature_type, vectors, _NoFallback(),
+                           str(stats_dir / "occurrences.json"), str(stats_dir / "tp_cardinalities.json"),
+                           str(stats_dir / "multiplicities.json"),
+                           hll_location=None if features == "gnce" else str(stats_dir / "hll_sketches.json"),
+                           minhash_location=minhash_location,
+                           contextualizer_location=contextualizer if features.startswith("hll_contextual") else None)
+
+
+def featurise(queries, dataset_dir, stats_dir, embedding_dir, features="hll", contextualizer=None, root_name=None,
+              rdf2vec_file="model.json"):
+    root = feature_root(dataset_dir, features, root_name)
+    splits = [root / name for name in SPLITS if (dataset_dir / name / "raw").is_dir()]
+    todo = [s for s in splits if not (s / "processed" / "processed_queries.pt").exists()]
+    if not todo:
+        print(f"[featurise] done: {[str(s / 'processed') for s in splits]}")
+        return
     # as load_queries_into_dataset, for every split present: the featuriser (and rdf2vec) loaded once
-    featurizer = load_featurizer(feature_type, FeaturizeQueriesRdf2Vec.load_vectors(str(embedding_dir / rdf2vec_file)),
-                                 _NoFallback(),
-                                 str(stats_dir / "occurrences.json"), str(stats_dir / "tp_cardinalities.json"),
-                                 str(stats_dir / "multiplicities.json"),
-                                 hll_location=None if features == "gnce" else str(stats_dir / "hll_sketches.json"),
-                                 minhash_location=minhash_location,
-                                 contextualizer_location=contextualizer if features == "hll_contextual" else None)
+    featurizer = make_featurizer(queries, stats_dir, embedding_dir, features, contextualizer, rdf2vec_file)
     for split_dir in todo:
         print(f"[featurise] {split_dir}", flush=True)
         QueryCardinalityDataset(root=str(split_dir), featurizer=featurizer,
@@ -471,12 +479,15 @@ def main():
                         help="Word2Vec threads; it reads walks.txt in C (corpus_file), so this scales with cores.")
     parser.add_argument("--steps", default="split,stats,embed,featurise,check,config",
                         help="Comma-separated subset of split,stats,minhash,embed,featurise,check,config.")
-    parser.add_argument("--features", choices=["hll", "hll_minhash", "hll_contextual", "gnce"], default="hll",
+    parser.add_argument("--features", choices=["hll", "hll_minhash", "hll_contextual", "hll_contextual_concat", "hll_scalar", "gnce"], default="hll",
                         help="hll: the mixed_yago_hll features. hll_minhash: + 4 MinHash set-intersection "
                              "features per variable (needs the minhash step), processed into <dataset>/hll_minhash. "
                              "hll_contextual: the rdf2vec part replaced by a frozen contextualizer (--contextualizer), "
-                             "processed into <dataset>/hll_contextual. gnce: GNCE-style features (rdf2vec, term "
-                             "occurrences, predicate multiplicities; no HLL), processed into <dataset>/gnce.")
+                             "processed into <dataset>/hll_contextual. hll_contextual_concat: the contextual vector appended "
+                             "to every node's features, rdf2vec kept. gnce: GNCE-style features (rdf2vec, term "
+                             "occurrences, predicate multiplicities; no HLL), processed into <dataset>/gnce. "
+                             "hll_scalar: the hll statistics columns with zeros in the embedding slot (no rdf2vec; "
+                             "for the quotient encoder, which replaces the slot), processed into <dataset>/hll_scalar.")
     parser.add_argument("--feature-root", default=None,
                         help="Directory name under the dataset for the processed splits (default: the feature name); "
                              "e.g. to keep features of different contextualizers apart.")
@@ -505,14 +516,14 @@ def main():
     if "embed" in steps:
         embeddings(queries, embedding_dir, args, endpoints)
     if "featurise" in steps:
-        if args.features == "hll_contextual" and not args.contextualizer:
-            raise SystemExit("--features hll_contextual needs --contextualizer")
+        if args.features.startswith("hll_contextual") and not args.contextualizer:
+            raise SystemExit(f"--features {args.features} needs --contextualizer")
         featurise(queries, dataset_dir, stats_dir, embedding_dir, args.features, args.contextualizer, args.feature_root,
                   args.rdf2vec_file)
     if "check" in steps and args.features != "gnce":    # gnce has other dimensions than the reference
         n_multiplicities = len(next(iter(_load(stats_dir / "multiplicities.json").values())))
         check(feature_root(dataset_dir, args.features, args.feature_root), ROOT / args.compare, 2 + n_multiplicities + 1 + 2,
-              4 if args.features == "hll_minhash" else 0)
+              4 if args.features == "hll_minhash" else 128 if args.features == "hll_contextual_concat" else 0)
     if "config" in steps:
         write_config(args, dataset_dir, stats_dir, embedding_dir)
 

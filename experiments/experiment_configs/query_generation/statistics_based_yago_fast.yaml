@@ -1,0 +1,28 @@
+# Fast generation on YAGO (2026-11-30, user: a new YAGO workload with the new generator, as WatDiv fast_v1):
+# statistics_based_yago (YAGO's result budget and acceptance) + the fast, estimated method of
+# statistics_based_watdiv_fast.yaml (no certificate: estimated spread buckets, estimated work screen, exact QLever
+# COUNT as the label). Spread strata on spread_with_scans, as agreed for yago_large (scan-dominated queries are
+# "the exact opposite of what we wanted").
+#   python -m src.random_query_generation.statistics_based_generation.generate --config-name statistics_based_yago_fast.yaml
+defaults:
+  - statistics_based_yago
+  - _self_
+
+generation:
+  mode: generate
+  method: estimated
+  output_directory: data/generated_queries/statistics_based_yago_fast
+
+  estimated:
+    max_work_factor: 10
+    max_constant_share: 0.005
+
+  acceptance:
+    max_candidate_factor: 100
+
+  spread_strata:
+    measure: spread_with_scans
+
+  adaptive:
+    selectivity: {window: 50, target_pass: 0.3, high_pass: 0.6, step: 0.5, max: 4.0}
+    max_attempts_per_query: 100

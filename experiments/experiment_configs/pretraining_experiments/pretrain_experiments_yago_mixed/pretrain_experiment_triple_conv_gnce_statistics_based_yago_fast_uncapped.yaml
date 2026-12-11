@@ -1,0 +1,23 @@
+# The uncapped-YAGO counterpart of pretrain_experiment_triple_conv_gnce_watdiv_fast_v1.yaml (GNCE-style reference:
+# rdf2vec + term occurrences + multiplicities, no HLL, no contextualizer, full queries only, standard loss, our backbone
+# architecture), on statistics_based_yago_fast_uncapped. rdf2vec: model_slim.json.
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+pretraining:
+  endpoint: "http://localhost:9000/"
+  dataset_train: "data/generated_queries/statistics_based_yago_fast_uncapped/gnce/dataset_train"
+  dataset_val: "data/generated_queries/statistics_based_yago_fast_uncapped/gnce/dataset_val"
+  embeddings: "data/rdf2vec_embeddings/statistics_based_yago_fast_uncapped/model_slim.json"
+  model_config: "experiments/model_configs/pretrain_model/t_cv_repr_exact_separate_head_own_embeddings_gnce.yaml"
+  occurrences_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/occurrences.json"
+  tp_cardinality_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/tp_cardinalities.json"
+  multiplicity_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/multiplicities.json"
+  feature_type: "predicate_edge"
+  n_epoch: 50
+  batch_size: 64
+  seed: 0
+  lr: 0.0001
+  experiment_root_directory: "experiments/experiment_outputs/statistics_based_yago_fast_uncapped/pretrained_models"

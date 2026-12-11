@@ -14,14 +14,14 @@ class QueryToEdgePredicateGraphHll:
     def __init__(self, entity_embeddings, env,
                  add_direction=False, term_occurrences=None,
                  predicate_multiplicities=None, loaded_hll_json=None,
-                 tp_cardinalities=None):
+                 tp_cardinalities=None, vector_size=None):
         self.entity_embeddings = entity_embeddings
         self.term_occurrences = term_occurrences or {}
         self.predicate_multiplicities = predicate_multiplicities
         self.env = env
         self.tp_cardinalities = tp_cardinalities or {}
 
-        self.vector_size = len(next(iter(self.entity_embeddings.values())))
+        self.vector_size = vector_size if vector_size is not None else len(next(iter(self.entity_embeddings.values())))
         self.add_direction_feature = add_direction
 
         self.n_multiplicities = 0
@@ -251,6 +251,25 @@ class QueryToEdgePredicateGraphHll:
 
     def get_unique_failed_terms(self):
         return self.embedding_unique_terms_failed
+
+class QueryToEdgePredicateGraphHllScalar(QueryToEdgePredicateGraphHll):
+    """predicate_edge_hll features without embeddings (PIPELINE_SPEC 5.2, `hll_scalar`): the same layout, the
+    statistics columns as predicate_edge_hll, zeros in the embedding slot of every node and edge (the quotient
+    encoder replaces that slot). The flags before the slot say what an estimator can embed: an IRI gets "has an
+    embedding" (0, 0, 1), a literal "no embedding" (0, 1, 0), a variable (1, 0, 0). predicate_edge_hll sets the
+    IRI flag from rdf2vec coverage instead, so the two differ on IRIs rdf2vec never walked."""
+
+    def __init__(self, env, vector_size=128, **kwargs):
+        super().__init__({}, env, vector_size=vector_size, **kwargs)
+
+    def term_to_embedding(self, term, term_to_id, is_predicate, log_features=True, hll_val=0.0):
+        vector = super().term_to_embedding(term, term_to_id, is_predicate, log_features, hll_val)
+        size = self.vector_size
+        vector[-size:] = [0.0] * size
+        if isinstance(term, rdflib.term.URIRef):
+            vector[-size - 3:-size] = [0.0, 0.0, 1.0]
+        return vector
+
 
 class QueryToEdgePredicateGraphHllMinHash(QueryToEdgePredicateGraphHll):
     """predicate_edge_hll features plus 4 per node from MinHash sketches of the sets each

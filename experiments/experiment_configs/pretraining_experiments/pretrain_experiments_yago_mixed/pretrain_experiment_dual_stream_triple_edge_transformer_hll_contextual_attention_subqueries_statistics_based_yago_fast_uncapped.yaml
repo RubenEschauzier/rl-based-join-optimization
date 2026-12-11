@@ -1,0 +1,31 @@
+# pretrain_experiment_triple_conv_hll_contextual_attention_subqueries_statistics_based_yago_fast_uncapped.yaml with the
+# DualStreamTripleEdgeTransformer backbone (dual_stream_triple_edge_transformer_hll.yaml); every other setting identical.
+#   python main.py --config pretrain_experiment_dual_stream_triple_edge_transformer_hll_contextual_attention_subqueries_statistics_based_yago_fast_uncapped.yaml \
+#       --config_dir experiments/experiment_configs/pretraining_experiments/pretrain_experiments_yago_mixed
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+pretraining:
+  endpoint: "http://localhost:9000/"
+  dataset_train: "data/generated_queries/statistics_based_yago_fast_uncapped/hll_contextual_attention/dataset_train"
+  dataset_val: "data/generated_queries/statistics_based_yago_fast_uncapped/hll_contextual_attention/dataset_val"
+  embeddings: "data/rdf2vec_embeddings/statistics_based_yago_fast_uncapped/model_slim.json"
+  model_config: "experiments/model_configs/pretrain_model/dual_stream_triple_edge_transformer_hll.yaml"
+  occurrences_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/occurrences.json"
+  tp_cardinality_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/tp_cardinalities.json"
+  multiplicity_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/multiplicities.json"
+  hll_location: "data/term_occurrences/statistics_based_yago_fast_uncapped/hll_sketches.json"
+  contextualizer_location: "experiments/experiment_outputs/statistics_based_yago_fast_uncapped/contextualizer_profiles_attention_hard/contextualizer.pt"
+  feature_type: "predicate_edge_hll_contextual"
+  n_epoch: 50
+  subquery_labels_train: "data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_train.json"
+  subquery_labels_val: "data/generated_queries/statistics_based_yago_fast_uncapped/subquery_labels/subquery_labels_val.json"
+  censored_loss: true
+  subquery_fraction: 0.35
+  num_workers: 1
+  batch_size: 64
+  seed: 0
+  lr: 0.0001
+  experiment_root_directory: "experiments/experiment_outputs/statistics_based_yago_fast_uncapped/pretrained_models"

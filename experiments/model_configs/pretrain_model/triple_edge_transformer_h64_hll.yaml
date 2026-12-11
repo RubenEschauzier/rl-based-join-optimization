@@ -1,0 +1,34 @@
+# triple_edge_transformer_hll.yaml with hidden size 64 (~270k parameters vs 155k of the TripleGINEConv backbone,
+# 884k at hidden 128): the size control.
+model:
+  type: GINEConv
+  embedding:
+    layers:
+      - type: TripleEdgeTransformer
+        in_channels: 136
+        edge_dim: 137
+        hidden_channels: 64
+        out_channels: 200
+        num_layers: 3
+        id: tet_1
+
+      - type: SumAggregation
+        id: sum_agg
+
+  heads:
+    - estimation_type: cardinality
+      layers:
+        - type: Linear
+          in_features: 200
+          out_features: 50
+          id: card_nn_lin_1
+        - type: ReLU
+          id: card_nn_relu_1
+        - type: Linear
+          in_features: 50
+          out_features: 1
+          id: card_nn_lin_2
+
+weight_location:
+  directory: ""
+  chkp: true

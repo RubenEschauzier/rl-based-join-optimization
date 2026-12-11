@@ -153,6 +153,11 @@ def mask_variables(mask: int, var_masks: Sequence[int]) -> int:
     return v
 
 
+def latency_key(a: int, b: int, sort_a: bool, sort_b: bool) -> tuple:
+    """The key of a join's measured execution time: its operand masks (smaller first) and whether each is sorted first."""
+    return (a, b, bool(sort_a), bool(sort_b)) if a < b else (b, a, bool(sort_b), bool(sort_a))
+
+
 def sort_rows(n: float) -> float:
     """n log2 n of sorting n rows."""
     return n * math.log2(max(n, 2.0))
@@ -221,12 +226,14 @@ class WorkStitchTable(StitchTable):
     a join's cost depends on its split (lazily read operands, sorted operands), so the top-down DP keeps, per set,
     the cheapest build for each of the join variables its result can come sorted by. A split whose join needs a read
     that is not measured, or the rows of an uncounted operand to sort, is not used. logcard: log1p counts (as
-    StitchTable); reads: {(other operand mask, pattern index): rows read or None}."""
+    StitchTable); reads: {(other operand mask, pattern index): rows read or None}. measured: {latency_key: cost in
+    rows}: a join's measured execution time (in the cost's rows) replaces its formula cost (latency labels)."""
 
     def __init__(self, sets: Iterable[int], logcard: dict[int, float], sizes: Sequence[int], var_masks: Sequence[int],
-                 reads: Mapping, cost: QLeverCost):
+                 reads: Mapping, cost: QLeverCost, measured: Mapping | None = None):
         super().__init__(sets, logcard)
         self.sizes, self.var_masks, self.reads, self.cost = sizes, var_masks, reads, cost
+        self.measured = measured or {}
         self.vars_of: dict[int, int] = {}
 
     def variables(self, m: int) -> int:
@@ -273,9 +280,11 @@ class WorkStitchTable(StitchTable):
                         jv = self.variables(v) & self.variables(w)
                         for sv, cv in states(v).items():
                             for sw, cw in states(w).items():
-                                c = join_work(self.cost, out_rows,
-                                              [(v, rows_of(v), bool(v & (v - 1)) and sv != jv),
-                                               (w, rows_of(w), bool(w & (w - 1)) and sw != jv)], self.reads, self.sizes)
+                                sort_v, sort_w = bool(v & (v - 1)) and sv != jv, bool(w & (w - 1)) and sw != jv
+                                c = self.measured.get(latency_key(v, w, sort_v, sort_w)) if self.measured else None
+                                if c is None:
+                                    c = join_work(self.cost, out_rows, [(v, rows_of(v), sort_v), (w, rows_of(w), sort_w)],
+                                                  self.reads, self.sizes)
                                 if c is not None and cv + cw + c < best.get(jv, math.inf):
                                     best[jv] = cv + cw + c
                 build[u] = best
@@ -299,3 +308,52 @@ def lazy_splits(splits, sizes: Sequence[int], cost: QLeverCost):
         return not m & (m - 1) and sizes[m.bit_length() - 1] >= cost.lazy_rows
     return [(a, b) for a, b in splits if lazy(a) or lazy(b)]
 
+
+
+def heuristic_beam_plan(n: int, neighbour_masks: Sequence[int], log_rows, sizes: Sequence[int],
+                        var_masks: Sequence[int], width: int, cost: QLeverCost, block_rows: int = 31_250):
+    """The heuristic baseline of the QLever cost: bushy.estimator_beam_plan, but each join costs join_work from
+    ESTIMATED rows (log_rows(masks) -> log1p rows, called once per step for the subsets not estimated before) and the
+    analytic rows read of a lazily read pattern (expected_rows_read: the other operand's estimated rows as uniformly
+    spread join values over the pattern's blocks), with QLever's sort rule; each forest keeps its components' sort
+    keys. Width 1 is greedy. Returns the cheapest complete tree."""
+    from src.supervised_value_estimation.amortized_dp.bushy import candidate_merges, initial_forest, merge
+
+    known: dict[int, float] = {}
+
+    def rows(m):
+        return sizes[m.bit_length() - 1] if not m & (m - 1) else math.expm1(known[m])
+
+    class AnalyticReads(dict):
+        def get(self, key, default=None):
+            other, p = key
+            return expected_rows_read(sizes[p], rows(other), block_rows)
+
+    reads = AnalyticReads()
+    beams = [(initial_forest(n), 0.0, {1 << i: i for i in range(n)}, {})]   # (forest, cost so far, trees, sort keys)
+    while len(beams[0][0]) > 1:
+        candidates = [(index, a, b) for index, (forest, _, _, _) in enumerate(beams)
+                      for a, b in candidate_merges(forest, neighbour_masks)]
+        missing = list(dict.fromkeys(m for _, a, b in candidates for m in (a, b, a | b)
+                                     if m & (m - 1) and m not in known))
+        if missing:
+            known.update(zip(missing, log_rows(missing)))
+        best: dict[tuple[int, ...], tuple[float, int, int]] = {}
+        for k, (index, a, b) in enumerate(candidates):
+            forest, so_far, _, keys = beams[index]
+            jv = mask_variables(a, var_masks) & mask_variables(b, var_masks)
+            c = join_work(cost, 1 + rows(a | b), [(a, rows(a), bool(a & (a - 1)) and keys.get(a) != jv),
+                                                  (b, rows(b), bool(b & (b - 1)) and keys.get(b) != jv)], reads, sizes)
+            child = merge(forest, a, b)
+            if child not in best or so_far + c < best[child][0]:
+                best[child] = (so_far + c, k, jv)
+        next_beams = []
+        for child, (total, k, jv) in sorted(best.items(), key=lambda item: item[1][0])[:width]:
+            index, a, b = candidates[k]
+            trees, keys = dict(beams[index][2]), dict(beams[index][3])
+            trees[a | b] = (trees.pop(a), trees.pop(b))
+            keys.pop(a, None), keys.pop(b, None)
+            keys[a | b] = jv
+            next_beams.append((child, total, trees, keys))
+        beams = next_beams
+    return next(iter(beams[0][2].values()))

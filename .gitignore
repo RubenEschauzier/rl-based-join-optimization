@@ -210,3 +210,6 @@ data/*
 !/logs/.keep
 /logs
 /runs/data
+
+# uv environments of external/ repos (PIPELINE_SPEC section 6)
+external/envs/

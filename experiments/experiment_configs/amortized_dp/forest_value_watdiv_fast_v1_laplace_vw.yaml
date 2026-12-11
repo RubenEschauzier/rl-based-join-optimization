@@ -1,0 +1,12 @@
+# forest_value_watdiv_fast_v1_vw.yaml with the censored Laplace cardinality loss instead of the strict hinge
+# (forest_value.losses): the negative log-likelihood of "count >= b" under Laplace(l, s), L1 below b, fading above.
+#   python -m src.supervised_value_estimation.amortized_dp.online.train_forest_value \
+#     --config-name forest_value_watdiv_fast_v1_laplace_vw.yaml
+defaults:
+  - forest_value_watdiv_fast_v1_vw
+  - _self_
+
+forest:
+  censored:
+    card: laplace
+    laplace_scale: 1.0

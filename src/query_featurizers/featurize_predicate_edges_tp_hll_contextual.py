@@ -8,6 +8,8 @@ every feature vector changes:
   predicate edges  rdf2vec vector  -> the contextualizer's (pretrained) predicate vector
 The contextualizer runs once per query (src/contextual_embeddings/inference.py).
 """
+import torch
+
 from src.query_featurizers.featurize_predicate_edges_tp_hll import QueryToEdgePredicateGraphHll
 
 
@@ -36,3 +38,31 @@ class QueryToEdgePredicateGraphHllContextual(QueryToEdgePredicateGraphHll):
             if replacement is not None:
                 vector[-self.vector_size:] = replacement.tolist()
         return vector
+
+
+class QueryToEdgePredicateGraphHllContextualConcat(QueryToEdgePredicateGraphHll):
+    """predicate_edge_hll features with the contextual vector of every node appended (concatenated) instead of
+    replacing rdf2vec: node features [statistics ; rdf2vec (all-ones for variables) ; contextual vector], so
+    136 -> 264 with 128-dimensional embeddings; edges as predicate_edge_hll (with a frozen token table the
+    contextualizer's predicate vectors are the rdf2vec ones). The contextual block is the last `vector_size`
+    columns of x (model layer ContextSlice)."""
+
+    def __init__(self, *args, contextualizer=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if contextualizer is None:
+            raise ValueError("a FrozenContextualizer is required")
+        if contextualizer.dim != self.vector_size:
+            raise ValueError(f"contextualizer dim {contextualizer.dim} != embedding size {self.vector_size}")
+        self.contextualizer = contextualizer
+
+    def transform_undirected(self, json_query):
+        patterns = json_query['rdflib_patterns']
+        nodes, _ = self.contextualizer.embed_query(patterns)
+        data = super().transform_undirected(json_query)
+        order = list(dict.fromkeys(term for s, _, o in patterns for term in (s, o)))   # get_node_features' order
+        if len(order) != data.x.shape[0]:
+            raise RuntimeError(f"{len(order)} terms but {data.x.shape[0]} node feature rows")
+        context = torch.stack([torch.as_tensor(nodes[t], dtype=torch.float) if t in nodes
+                               else torch.zeros(self.vector_size) for t in order])
+        data.x = torch.cat([data.x, context], dim=1)
+        return data

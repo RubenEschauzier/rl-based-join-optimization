@@ -151,7 +151,9 @@ def load_queries_into_dataset_single(queries_location,
 
 
 def load_featurizer(featurizer_type: typing.Literal["labeled_edge", "predicate_edge", "predicate_edge_hll",
-                                                    "predicate_edge_hll_minhash", "predicate_edge_hll_contextual"],
+                                                    "predicate_edge_hll_minhash", "predicate_edge_hll_contextual",
+                                                    "predicate_edge_hll_contextual_concat",
+                                                    "predicate_edge_hll_scalar"],
                     vectors, query_env,
                     occurrences_location=None, tp_cardinality_location=None, multiplicity_location=None,
                     hll_location=None, minhash_location=None, contextualizer_location=None):
@@ -186,6 +188,13 @@ def load_featurizer(featurizer_type: typing.Literal["labeled_edge", "predicate_e
                                                       predicate_multiplicities=predicate_multiplicities,
                                                       tp_cardinalities=tp_cardinality,
                                                       loaded_hll_json=hll)
+    elif featurizer_type == "predicate_edge_hll_scalar":
+        from src.query_featurizers.featurize_predicate_edges_tp_hll import QueryToEdgePredicateGraphHllScalar
+        query_to_graph = QueryToEdgePredicateGraphHllScalar(query_env,
+                                                            term_occurrences=occurrences,
+                                                            predicate_multiplicities=predicate_multiplicities,
+                                                            tp_cardinalities=tp_cardinality,
+                                                            loaded_hll_json=hll)
     elif featurizer_type == "predicate_edge_hll_minhash":
         with open(minhash_location, 'r') as f:
             minhash = json.load(f)
@@ -206,6 +215,17 @@ def load_featurizer(featurizer_type: typing.Literal["labeled_edge", "predicate_e
                                                                 loaded_hll_json=hll,
                                                                 contextualizer=FrozenContextualizer(
                                                                     contextualizer_location))
+    elif featurizer_type == "predicate_edge_hll_contextual_concat":
+        from src.contextual_embeddings.inference import FrozenContextualizer
+        from src.query_featurizers.featurize_predicate_edges_tp_hll_contextual import \
+            QueryToEdgePredicateGraphHllContextualConcat
+        query_to_graph = QueryToEdgePredicateGraphHllContextualConcat(vectors, query_env,
+                                                                      term_occurrences=occurrences,
+                                                                      predicate_multiplicities=predicate_multiplicities,
+                                                                      tp_cardinalities=tp_cardinality,
+                                                                      loaded_hll_json=hll,
+                                                                      contextualizer=FrozenContextualizer(
+                                                                          contextualizer_location))
     else:
         raise NotImplementedError
     return functools.partial(query_to_graph.transform_undirected)

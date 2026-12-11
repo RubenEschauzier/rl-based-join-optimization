@@ -1,0 +1,63 @@
+# WatDiv fast_v1 on Virtual Wall: the forest value planner trained online from the concat+LN+drop backbone (best plan
+# quality of the contextual ablation, 2026-11-20), with the generator's failed queries (failed_queries.py) as 25% of
+# each round's new queries, queries retired after 3 executions in which every plan failed, and a failed validation
+# reported apart (C_out of the counted plans + saved queries with the whole plan forced, vs GNCE).
+#   python -m src.supervised_value_estimation.amortized_dp.online.train_forest_value \
+#     --config-name forest_value_watdiv_fast_v1_vw.yaml
+defaults:
+  - forest_value_mixed_yago_v2_vw
+  - _self_
+
+estimator:
+  config: experiments/model_configs/pretrain_model/t_cv_repr_exact_separate_head_own_embeddings_hll_contextual_concat_ln_drop.yaml
+  run: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/pretrained_models/pretrain_experiment_triple_conv_hll_contextual_concat_ln_drop_subqueries_watdiv_fast_v1.yaml-20-11-2026-09-30-22
+  select: val_loss           # epoch 37, the epoch of the plan-quality and failed-query comparisons
+
+gnce:
+  config: experiments/model_configs/pretrain_model/t_cv_repr_exact_separate_head_own_embeddings_gnce.yaml
+  run: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/pretrained_models/pretrain_experiment_triple_conv_gnce_watdiv_fast_v1.yaml-18-11-2026-11-52-52
+  select: val_loss           # epoch 48
+  dataset: data/generated_queries/statistics_based_watdiv_fast_v1/gnce/dataset_val
+  failed_dataset: data/generated_queries/watdiv_fast_v1_failed/gnce/dataset_val
+
+data:
+  train_dir: data/generated_queries/statistics_based_watdiv_fast_v1/hll_contextual_concat/dataset_train
+  val_dir: data/generated_queries/statistics_based_watdiv_fast_v1/hll_contextual_concat/dataset_val
+  failed_train_dir: data/generated_queries/watdiv_fast_v1_failed/hll_contextual_concat/dataset_train
+  failed_val_dir: data/generated_queries/watdiv_fast_v1_failed/hll_contextual_concat/dataset_val
+
+online:
+  output_directory: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/forest_value
+  count_memo: experiments/experiment_outputs/statistics_based_watdiv_fast_v1/count_memo.pkl
+  retire_after: 3            # executions in which every counted plan had a failed join (any query; 0: never)
+  plan_counting:             # plan_counting.py: a plan's joins from ONE forced execution (validation: subset counts)
+    enabled: true
+    default_s: 60            # first execution of a query (as the failed-query comparisons)
+    min_s: 1                 # QLever's timeout is in whole seconds
+    multiplier: 3.0          # then 3 x the query's fastest SUCCESSFUL execution (failures never tighten)
+  failed:
+    fraction: 0.25           # share of each round's new queries from the failed training split
+    count_root: false        # the whole failed query is not counted again with QLever's plan
+  validation:
+    n_queries: 2000
+    true_counts_cache: null
+    failed:
+      n_queries: 300
+      forced_planners: ["value beam-8", "est beam-8", "GNCE beam-8"]
+      forced_timeout_s: 60
+      forced_endpoints: [     # the :7014 instances of the failed-query comparisons (10.2.32.225:7014 left out:
+        "http://10.2.32.224:7014",   # memory errors on plans that counted elsewhere, 2026-11-20)
+        "http://10.2.32.214:7014",
+        "http://10.2.32.216:7014",
+        "http://10.2.32.226:7014",
+        "http://10.2.32.227:7014",
+      ]
+  execution:
+    ports_per_host: 6        # WatDiv: ports 7000-7005 on each of the six hosts
+
+forest:
+  degrees: data/term_occurrences/statistics_based_watdiv_fast_v1/predicate_degrees.json
+  censored:                  # failed counts (plan execution AND the subset fallback failed) as lower bounds
+    enabled: true
+    card: strict             # forest_value_watdiv_fast_v1_laplace_vw.yaml: the Laplace variant
+    margin: null             # log 3 (plan_counting.multiplier)

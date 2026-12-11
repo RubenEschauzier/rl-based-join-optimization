@@ -1,0 +1,45 @@
+diff --git a/fice/datasets.py b/fice/datasets.py
+index 4e7efa7..d762fec 100644
+--- a/fice/datasets.py
++++ b/fice/datasets.py
+@@ -2493,3 +2493,24 @@ class yago_path_queries_ranking(NTRankingQueries):
+             type="path", **kwargs,
+         )
+ 
++
++
++# --- pipeline datasets (external/patches/fice-pipeline-datasets.patch) ---------------------------------------------
++# Graphs and query sets named in data/pipeline_datasets.json, which the pipeline's adapter writes:
++#   {"graphs": {name: nt_file}, "queries": {name: {"file": json_file, "ranking": bool, "type": str}}}
++# Files live where the built-in sets keep theirs: data/<name>/raw/<file>.
++PIPELINE_DATASETS = DEFAULT_DATA_ROOT / "pipeline_datasets.json"
++
++
++def pipeline_registries():
++    """({graph name: loader}, {query set name: loader}) for data_helper's registries; empty without the file."""
++    from functools import partial
++    if not PIPELINE_DATASETS.exists():
++        return {}, {}
++    spec = json.loads(PIPELINE_DATASETS.read_text())
++    graphs = {name: partial(NTDatasets, url=f"file:///{file}", dataset_name=name)
++              for name, file in spec.get("graphs", {}).items()}
++    queries = {name: partial(NTRankingQueries if q.get("ranking") else NTQueries, url=f"file:///{q['file']}",
++                             dataset_name=name, type=q.get("type", "mixed"))
++               for name, q in spec.get("queries", {}).items()}
++    return graphs, queries
+diff --git a/scripts/utils/data_helper.py b/scripts/utils/data_helper.py
+index 1b88164..655dceb 100644
+--- a/scripts/utils/data_helper.py
++++ b/scripts/utils/data_helper.py
+@@ -217,6 +217,11 @@ QUERY_REGISTRY = {
+     "yago_path_queries_ranking": datasets.yago_path_queries_ranking,
+ }
+ 
++# pipeline datasets (external/patches/fice-pipeline-datasets.patch)
++_pipeline_graphs, _pipeline_queries = datasets.pipeline_registries()
++DATASET_REGISTRY.update(_pipeline_graphs)
++QUERY_REGISTRY.update(_pipeline_queries)
++
+ 
+ def get_dataset_class(dataset_name: str):
+     """Get the dataset class from the registry based on config name."""

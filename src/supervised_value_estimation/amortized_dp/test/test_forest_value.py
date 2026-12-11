@@ -579,3 +579,77 @@ def test_beam_loss_pools(cost):
     none = fv.build_query_data(n, nb, patterns, degrees, groups[0], counts, 10 ** 9, **extra)
     assert len(none["pool_forest"]) == 0
     assert float(fv.losses(fv.forward_batch(net, [none], *encode(none["masks"].tolist()), "cpu", 0.5), 0.5)["beam"]) == 0
+
+
+def _censored_parts(n, seed, n_failed=3):
+    """The same counted query twice: all counts, and with some joins failed (a valid lower bound b: the smallest true
+    count among them), the latter built with censored targets."""
+    patterns, nb, degrees = _query(n, seed)
+    encode, _ = _encoder(n, seed)
+    net = _net(seed)
+    ctx = fv.QueryContext(n, nb, patterns, degrees, encode)
+    trees = [fv.beam_plan(net, ctx, w)[0] for w in (1, 2, 4)]
+    from src.supervised_value_estimation.amortized_dp.soft_dp import connected_masks
+    conn = torch.nonzero(connected_masks(nb, "cpu")).squeeze(1).tolist()
+    truth = {m: random.Random(m).randint(1, 10 ** 6) for m in conn if m & (m - 1)}
+    on_plans = sorted({m for t in trees for m in bushy.internal_masks(t)} - {(1 << n) - 1})
+    failed = random.Random(seed).sample(on_plans, min(n_failed, len(on_plans)))
+    b = min(truth[m] for m in failed)
+    counts = {m: (None if m in failed else c) for m, c in truth.items()}
+    full = fv.build_query_data(n, nb, patterns, degrees, trees, truth, 10 ** 9, censored=True)
+    cens = fv.build_query_data(n, nb, patterns, degrees, trees, counts, b, censored=True)
+    return full, cens, encode, net
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_censored_targets_bound_the_true_cost_to_go(seed):
+    full, cens, _, _ = _censored_parts(7, seed)
+    assert torch.equal(full["g_up"], full["g_true"]) and torch.equal(full["q_up"], full["q_true"])   # nothing failed
+    for low, up, true in ((cens["g_true"], cens["g_up"], full["g_true"]), (cens["q_true"], cens["q_up"], full["q_true"])):
+        ok = ~torch.isnan(true) & ~torch.isnan(low)
+        assert bool((low[ok] <= true[ok] + 1e-6).all())
+        has_up = ok & ~torch.isnan(up)
+        assert bool((true[has_up] <= up[has_up] + 1e-6).all())
+    assert bool((torch.nan_to_num(cens["g_up"], nan=1e9) > cens["g_true"] + 1e-6).any())   # some target is censored
+
+
+def test_censored_losses_without_failures_are_the_plain_ones():
+    full, _, encode, net = _censored_parts(7, 1)
+    out = fv.forward_batch(_net(1, trained=True), [full], *encode(full["masks"].tolist()), "cpu", 0.5)
+    plain = fv.losses(out, 0.5)
+    for card in ("strict", "laplace"):
+        cens = fv.losses(out, 0.5, censored={"card": card, "scale": 1.0, "margin": math.log(3)})
+        for key in ("l1_raw", "l1_bound", "value", "plan", "floor"):
+            assert torch.isclose(plain[key], cens[key], atol=1e-6), (card, key)
+
+
+def test_censored_losses_with_failures():
+    _, cens, encode, _ = _censored_parts(8, 2, n_failed=4)
+    out = fv.forward_batch(_net(2, trained=True), [cens], *encode(cens["masks"].tolist()), "cpu", 0.5)
+    strict = fv.losses(out, 0.5, censored={"card": "strict", "margin": 0.0})
+    laplace = fv.losses(out, 0.5, censored={"card": "laplace", "scale": 1.0, "margin": 0.0})
+    wide = fv.losses(out, 0.5, censored={"card": "strict", "margin": 5.0})
+    assert float(laplace["l1_raw"]) <= float(strict["l1_raw"]) + 1e-6      # equal below the bound, <= 0 above
+    assert strict["censored_candidates"] > 0
+    assert float(wide["plan"]) >= float(strict["plan"]) - 1e-6              # a larger margin: censored ones look worse
+    assert torch.isclose(strict["value"], wide["value"])
+
+
+def test_laplace_card_loss_is_l1_below_the_bound_and_fades_above():
+    est = torch.tensor([0.0, 4.0, 5.0, 6.0, 20.0], requires_grad=True)
+    true = torch.full((5,), 5.0)
+    out = {"l": est, "raw_index": torch.arange(5), "raw_true": true, "raw_failed": torch.ones(5, dtype=torch.bool),
+           "raw_part": torch.zeros(5, dtype=torch.long), "node_true": torch.full((0,), math.nan), "l2": torch.zeros(0),
+           "node_failed": torch.zeros(0, dtype=torch.bool), "node_part": torch.zeros(0, dtype=torch.long),
+           "g_true": torch.zeros(0), "g_up": torch.zeros(0), "forest_k": torch.zeros(0, dtype=torch.long),
+           "V": torch.zeros(0), "forest_part": torch.zeros(0, dtype=torch.long), "w_true": torch.zeros(0), "W": torch.zeros(0),
+           "cand": torch.zeros(0, 3, dtype=torch.long), "state_forest": torch.zeros(0, dtype=torch.long),
+           "q_true": torch.zeros(0), "q_up": torch.zeros(0), "q_hat": torch.zeros(0), "state_part": torch.zeros(0, dtype=torch.long),
+           "node_read1_true": torch.zeros(0), "node_read2_true": torch.zeros(0),
+           "read1": torch.zeros(0), "read2": torch.zeros(0)}
+    loss = fv.losses(out, 0.5, censored={"card": "laplace", "scale": 1.0})["l1_raw"] * 5
+    loss.backward()
+    g = est.grad.tolist()
+    assert g[0] == pytest.approx(-1.0) and g[1] == pytest.approx(-1.0)     # below the bound: as L1
+    assert g[2] == pytest.approx(-1.0, abs=1e-6)                            # continuous at the bound
+    assert -1.0 < g[3] < 0.0 and abs(g[4]) < 1e-5                          # fading above it

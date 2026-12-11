@@ -42,6 +42,12 @@ forest:
   max_plans_per_query: 16    # counted plans kept per query for training (most recent)
   reference_planners: true   # validation: the plain estimator beam-8 and the lattice DP + hard bound
   builds_per_forest: 1       # builds of the same child forest every beam keeps (1: one per forest, as before)
+  censored:                  # a failed count as a lower bound (forest_value.losses), not 2 x the largest count
+    enabled: false
+    card: strict             # strict: relu(log b - l) | laplace: censored Laplace NLL (L1 below b, fading above)
+    laplace_scale: 1.0       # s of the Laplace variant (log1p units)
+    margin: null             # plan: a censored candidate costs >= the best exact one + margin; null: log(timeout multiplier)
+    bound_factor: 1.0        # b = bound_factor x the query's largest successful count
   beam_loss:                 # the beam-aware loss instead of the per-state plan loss (forest_value.py module text)
     enabled: false
     widths: [1, 4, 8]        # each query's deployed beam width, drawn per query (the loss's k)

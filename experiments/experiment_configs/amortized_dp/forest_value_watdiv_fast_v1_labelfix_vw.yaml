@@ -1,0 +1,15 @@
+# WatDiv online run with the label fixes (train_forest_value.py module text, 2026-11-23): impossible and redundant
+# zero counts left out of the L1, and the pretraining subquery labels replayed next to the online counts. Otherwise
+# the strict run of 20-11 (forest_value_watdiv_fast_v1_vw.yaml), which lost est quality on queries with an empty join.
+defaults:
+  - forest_value_watdiv_fast_v1_vw
+  - _self_
+online:
+  rounds: 15                 # the strict run's degradation showed by round 5; validation at rounds 0, 5, 10, 15
+  label_filter:
+    impossible_zeros: true   # a zero with a counted superset that has rows
+    redundant_zeros: true    # a zero whose counted proper subset is already zero
+  pretrain_replay:
+    labels: data/generated_queries/statistics_based_watdiv_fast_v1/subquery_labels/subquery_labels_train.json
+    queries_per_batch: 32    # as online.queries_per_batch: one replay batch per training step
+    weight: 1.0              # as online.l1_weight

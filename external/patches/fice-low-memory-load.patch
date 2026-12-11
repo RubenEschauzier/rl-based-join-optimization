@@ -1,0 +1,92 @@
+diff --git a/fice/datasets.py b/fice/datasets.py
+index 4e7efa7..a24d71a 100644
+--- a/fice/datasets.py
++++ b/fice/datasets.py
+@@ -1,3 +1,5 @@
++import array
++import gc
+ import pathlib
+ from pathlib import Path
+ from urllib.parse import urlparse
+@@ -112,12 +114,13 @@ class NTDatasets(InMemoryDataset):
+         occurrences_relations: Dict[str, List[int]] = {}
+         occurrences_entity: Dict[str, List[int]] = {}
+ 
+-        mapped_triplets: List[Tuple[int, int, int]] = []
++        # pipeline: ids in a flat int64 array, not a list of tuples (same ids, a fraction of the memory)
++        mapped_triplets = array.array("q")
+ 
+         # Stream the NT file line-by-line and parse robustly
+         with open(self.raw_file_path, "r", encoding="utf-8") as file:
+-            lines = file.readlines()
+-            for line in tqdm(lines, desc="Processing triples"):
++            # pipeline: iterate the file instead of readlines() (same lines, never all in memory)
++            for line in tqdm(file, desc="Processing triples"):
+                 # split into three last whitespace-separated tokens (s, p, o.)
+                 parts = line.strip().split(" ")[:3]
+                 if len(parts) != 3:
+@@ -138,7 +141,7 @@ class NTDatasets(InMemoryDataset):
+                 if p not in relation_to_id:
+                     relation_to_id[p] = len(relation_to_id)
+ 
+-                mapped_triplets.append(
++                mapped_triplets.extend(
+                     (entity_to_id[s], relation_to_id[p], entity_to_id[o])
+                 )
+ 
+@@ -163,13 +166,18 @@ class NTDatasets(InMemoryDataset):
+         with relation_occurrences_path.open("w", encoding="utf-8") as f:
+             json.dump(occurrences_relations, f, indent=2, sort_keys=True)
+ 
++        # pipeline: the maps are on disk; free them before the tensors are built
++        del entity_to_id, relation_to_id, occurrences_entity, occurrences_relations
++        gc.collect()
++
+         # build tensors with explicit dtypes
+         if len(mapped_triplets) == 0:
+             raise ValueError(f"No valid triplets parsed from {self.raw_file_path}")
+ 
+-        triplets = torch.tensor(mapped_triplets, dtype=torch.long)
++        triplets = torch.frombuffer(mapped_triplets, dtype=torch.long).view(-1, 3)
+         edge_index = triplets[:, [0, 2]].t().contiguous()
+         edge_type = triplets[:, 1].contiguous().long()
++        del triplets, mapped_triplets
+ 
+         graph = Data(
+             edge_index=edge_index,
+diff --git a/fice/tasks.py b/fice/tasks.py
+index e4b8257..bd1e5e4 100644
+--- a/fice/tasks.py
++++ b/fice/tasks.py
+@@ -141,6 +141,13 @@ def compute_ranking(pred, target, mask=None):
+     return ranking
+ 
+ 
++def _unique_rows(nodes, rels, num_rels):
++    # pipeline: same result as torch.vstack([nodes, rels]).T.unique(dim=0) (sorted rows), through one int64 key
++    # per row: unique(dim=0) on 58M rows peaks near 19 GB, this at a few GB
++    key = torch.unique(nodes.long() * num_rels + rels.long())
++    return torch.stack([key // num_rels, key % num_rels], dim=1)
++
++
+ def build_relation_graph(graph):
+ 
+     # expect the graph is already with inverse edges
+@@ -149,7 +156,7 @@ def build_relation_graph(graph):
+     num_nodes, num_rels = graph.num_nodes, graph.num_relations
+     device = edge_index.device
+ 
+-    Eh = torch.vstack([edge_index[0], edge_type]).T.unique(dim=0)  # (num_edges, 2)
++    Eh = _unique_rows(edge_index[0], edge_type, num_rels)  # (num_edges, 2)
+     Dh = scatter_add(torch.ones_like(Eh[:, 1]), Eh[:, 0])
+ 
+     EhT = torch.sparse_coo_tensor(
+@@ -162,7 +169,7 @@ def build_relation_graph(graph):
+         torch.ones(Eh.shape[0], device=device), 
+         (num_nodes, num_rels)
+     )
+-    Et = torch.vstack([edge_index[1], edge_type]).T.unique(dim=0)  # (num_edges, 2)
++    Et = _unique_rows(edge_index[1], edge_type, num_rels)  # (num_edges, 2)
+ 
+     Dt = scatter_add(torch.ones_like(Et[:, 1]), Et[:, 0])
+     assert not (Dt[Et[:, 0]] == 0).any()

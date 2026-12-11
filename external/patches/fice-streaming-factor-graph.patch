@@ -1,0 +1,199 @@
+diff --git a/scripts/utils/data_helper.py b/scripts/utils/data_helper.py
+index 655dceb..f149705 100644
+--- a/scripts/utils/data_helper.py
++++ b/scripts/utils/data_helper.py
+@@ -1,5 +1,8 @@
+ import torch
+ import json
++import os
++import shutil
++import numpy as np
+ import random
+ import logging
+ from typing import Dict, List, Tuple, Union
+@@ -247,17 +250,33 @@ def get_dataset_processed_dir(dataset_name: str):
+     dataset_name_lower = dataset_name.lower()
+     return Path(datasets.DEFAULT_DATA_ROOT) / dataset_name_lower / "processed"
+ 
++# pipeline: each data entry of a config (train, validation) loaded the graph, its maps and its factor graph again;
++# they are read-only, so one copy per dataset name is shared (same objects, same output)
++_LOADED_DATASETS: Dict[str, object] = {}
++_LOADED_OCCURRENCES: Dict[str, tuple] = {}
++_LOADED_FACTOR_GRAPHS: Dict[str, Data] = {}
++
++
+ def load_dataset(dataset_name: str) -> datasets.NTDatasets:
+     """Load the graph dataset and verify its properties."""
++    if dataset_name in _LOADED_DATASETS:
++        return _LOADED_DATASETS[dataset_name]
+     DatasetClass = get_dataset_class(dataset_name)
+     
+     graph_dataset = DatasetClass()
+     graph = graph_dataset[0].to("cpu")
++    _LOADED_DATASETS[dataset_name] = graph
+     return graph
+ 
+ 
+ def load_occurrences(dataset_name: str):
+     """Load entity and relation mappings and occurrence data."""
++    if dataset_name not in _LOADED_OCCURRENCES:
++        _LOADED_OCCURRENCES[dataset_name] = _read_occurrences(dataset_name)
++    return _LOADED_OCCURRENCES[dataset_name]
++
++
++def _read_occurrences(dataset_name: str):
+     processed_dir = get_dataset_processed_dir(dataset_name)
+     
+     entity_occurrences_path = processed_dir / "entity_occurrences.json"
+@@ -565,8 +584,151 @@ def make_factor_graph(data):
+     )
+ 
+ 
++# pipeline: the factor graph on disk ------------------------------------------------------------------------------
++# make_factor_graph holds the whole edge list (2 x 2F int64 plus [count, role] per edge), and PyG's NeighborSampler
++# then sorts a second copy into CSC (to_csc). On YAGO that is 30+ GB. The sampler only ever reads that CSC, so it is
++# written once, from the triples, to <processed>/<name>_factor_csc/ and memory-mapped:
++#   colptr (n + 1), row (E): to_csc(make_factor_graph(data)) as NeighborSampler builds it; edge_attr (E, 2): their
++#   edge_attr in make_factor_graph's own edge order, which is how MultigraphNeighborSampler indexes it (with the CSC
++#   edge positions the sampler returns, as in their code).
++# Their CSC sort (pyg_lib index_sort) is a stable radix sort on inputs of more than ~50k values, i.e. on any real
++# graph: column by column, rows in edge-list order. The files hold exactly that order, so sampling and the sampled
++# subgraphs are the same as theirs. The graph is handed to their sampler as `adj_t`, which to_csc takes as is.
++FACTOR_STORE_VERSION = 1
++
++
++def factor_store_dir(dataset_name):
++    return get_dataset_processed_dir(dataset_name) / f"{dataset_name}_factor_csc"
++
++
++def _triple_columns(s, p, o, num_entities):
++    """Forward edges of triples s, p, o in make_factor_graph's order: per triple its distinct targets, ascending
++    (subject and object entities below the relation node p + N), with [count, role]; a self-loop s == o is one
++    edge of count 2, role 1 + 3. Returns targets (k, 3), attrs (k, 3, 2), keep mask (k, 3)."""
++    loop = s == o
++    lo, hi = torch.minimum(s, o), torch.maximum(s, o)
++    targets = torch.stack([lo, hi, p + num_entities], dim=1)
++    count = torch.ones(s.numel(), 3)
++    role = torch.empty(s.numel(), 3)
++    role[:, 0] = torch.where(s <= o, 1.0, 3.0)
++    role[:, 1] = torch.where(s <= o, 3.0, 1.0)
++    role[:, 2] = 2.0
++    role[loop, 0] = 4.0
++    count[loop, 0] = 2.0
++    keep = torch.ones(s.numel(), 3, dtype=torch.bool)
++    keep[:, 1] = ~loop
++    return targets, torch.stack([count, role], dim=2), keep
++
++
++def build_factor_store(data, out_dir, chunk=1 << 23):
++    """to_csc(make_factor_graph(data)) and its edge_attr, written to out_dir without building the edge list.
++
++    Columns [0, N + R) (entities, relations) hold the forward edges triple -> target, rows the triple nodes in
++    triple order; columns [N + R, N + R + T) (triples) hold the reverse edges target -> triple, rows the targets in
++    the order of the triple's forward edges. Edge order (for edge_attr): all forward edges, then all reverse edges."""
++    out_dir = Path(out_dir)
++    s, o = data.edge_index[0].long(), data.edge_index[1].long()
++    p = data.edge_type.long()
++    N, R, T = int(data.num_nodes), int(p.max().item()) + 1, s.numel()
++    base, n = N + R, N + R + T
++    loop = s == o
++    num_forward = 3 * T - int(loop.sum())
++    E = 2 * num_forward
++
++    tmp = out_dir.with_name(out_dir.name + ".tmp")
++    shutil.rmtree(tmp, ignore_errors=True)
++    tmp.mkdir(parents=True)
++    mm = lambda name, shape, dtype: np.lib.format.open_memmap(tmp / f"{name}.npy", mode="w+", dtype=dtype, shape=shape)
++    colptr, row, edge_attr = mm("colptr", (n + 1,), np.int64), mm("row", (E,), np.int64), mm("edge_attr", (E, 2), np.float32)
++
++    # colptr: in-degrees of entity / relation columns, then 3 (2 for a self-loop) per triple column
++    deg = torch.bincount(s, minlength=base) + torch.bincount(p + N, minlength=base)
++    deg += torch.bincount(o[~loop], minlength=base)
++    colptr[0] = 0
++    colptr[1:base + 1] = torch.cumsum(deg, 0).numpy()
++    del deg
++    colptr[base + 1:] = (num_forward + torch.cumsum(3 - loop.long(), 0)).numpy()
++    assert int(colptr[base]) == num_forward
++
++    # rows of entity / relation columns: triple nodes sorted by (target, triple id), as one int64 key each
++    keys = np.empty(num_forward, dtype=np.int64)
++    t = torch.arange(T, dtype=torch.long)
++    at = 0
++    for target, mask in ((s, None), (o, ~loop), (p + N, None)):
++        k = target * T + t if mask is None else target[mask] * T + t[mask]
++        keys[at:at + k.numel()] = k.numpy()
++        at += k.numel()
++        del k
++    del t
++    keys.sort()
++    for i in range(0, num_forward, chunk):
++        j = min(i + chunk, num_forward)
++        row[i:j] = keys[i:j] % T + base
++    del keys
++
++    # rows of triple columns and edge_attr, chunk by chunk of triples in order
++    fwd = rev = 0
++    for i in range(0, T, chunk):
++        targets, attrs, keep = _triple_columns(s[i:i + chunk], p[i:i + chunk], o[i:i + chunk], N)
++        targets, attrs = targets[keep], attrs[keep]
++        k = targets.size(0)
++        row[num_forward + fwd:num_forward + fwd + k] = targets.numpy()
++        edge_attr[fwd:fwd + k] = attrs.numpy()
++        attrs[:, 1] = -attrs[:, 1]
++        edge_attr[num_forward + fwd:num_forward + fwd + k] = attrs.numpy()
++        fwd += k
++    assert fwd == num_forward
++    for a in (colptr, row, edge_attr):
++        a.flush()
++    del colptr, row, edge_attr
++    meta = {"version": FACTOR_STORE_VERSION, "num_nodes": n, "num_edges": E, "num_entities": N,
++            "num_relations": R, "num_triples": T, "dataset_name": f"{data.dataset_name}_factor"}
++    with open(tmp / "meta.json", "w") as f:
++        json.dump(meta, f, indent=2)
++    shutil.rmtree(out_dir, ignore_errors=True)
++    os.replace(tmp, out_dir)
++    return meta
++
++
++def load_factor_store(store_dir):
++    """The factor graph as a Data for their sampler: adj_t over the memory-mapped CSC, edge_attr memory-mapped,
++    and the attributes their training reads (num_nodes, original_num_nodes, original_num_relations, dataset_name)."""
++    from torch_sparse import SparseTensor
++    store_dir = Path(store_dir)
++    with open(store_dir / "meta.json") as f:
++        meta = json.load(f)
++    # copy-on-write mappings: pages are read on demand and stay page cache, never a private copy
++    mm = lambda name: torch.from_numpy(np.load(store_dir / f"{name}.npy", mmap_mode="c"))
++    n = meta["num_nodes"]
++    adj_t = SparseTensor(rowptr=mm("colptr"), col=mm("row"), sparse_sizes=(n, n), is_sorted=True, trust_data=True)
++    return Data(
++        adj_t=adj_t,
++        edge_attr=mm("edge_attr"),
++        num_nodes=n,
++        dataset_name=meta["dataset_name"],
++        original_num_nodes=meta["num_entities"],
++        original_num_relations=meta["num_relations"],
++    )
++
++
++def get_or_build_factor_store(dataset, dataset_name):
++    if dataset_name in _LOADED_FACTOR_GRAPHS:
++        return _LOADED_FACTOR_GRAPHS[dataset_name]
++    store = factor_store_dir(dataset_name)
++    meta_path = store / "meta.json"
++    if not (meta_path.exists() and json.loads(meta_path.read_text()).get("version") == FACTOR_STORE_VERSION):
++        logger.info(f"Writing factor graph of {dataset_name} to {store}...")
++        build_factor_store(dataset, store)
++    logger.info(f"Memory-mapping factor graph from {store}")
++    graph = load_factor_store(store)
++    _LOADED_FACTOR_GRAPHS[dataset_name] = graph
++    return graph
++
++
+ def get_or_build_graph(dataset, dataset_name, graph_type):
+     """Build or load cached bipartite/factor graph for a dataset."""
++    if graph_type == "factor":
++        return get_or_build_factor_store(dataset, dataset_name)  # pipeline: see above
+     processed_dir = get_dataset_processed_dir(dataset_name)
+     cache_path = processed_dir / f"{dataset_name}_{graph_type}.pt"
+     if cache_path.exists():
