@@ -117,9 +117,12 @@ def setup_inputs(cfg):
 # gnce_setup ------------------------------------------------------------------------------------------------------
 
 def ensure_env(cfg, log=print, run=None):
-    """uv sync of their lockfile into gnce.env (without installing their package: `src` comes from a code copy)."""
+    """uv sync of their lockfile into gnce.env (without installing their package: `src` comes from a code copy).
+    torch-scatter is left out: their code never imports it, and their lock builds it from source against a newer
+    torch than the one it installs (it does not load where it builds, and gcc 9 on the VW cannot build it)."""
     env = repo_path(settings(cfg)["env"])
-    cmd = ["uv", "sync", "--frozen", "--no-install-project", "--project", SUBMODULE]
+    cmd = ["uv", "sync", "--frozen", "--no-install-project", "--no-install-package", "torch-scatter",
+           "--project", SUBMODULE]
     if run is not None:
         run(cmd, env={"UV_PROJECT_ENVIRONMENT": str(env)})
     else:
@@ -156,8 +159,7 @@ def run_setup(ctx):
 
 
 def check_setup(ctx):
-    # torch_scatter is left out: their lockfile builds it against a newer torch, so it does not load, and PyG falls
-    # back to torch's own scatter (GNCE never imports it)
+    # torch_scatter is not installed (ensure_env): PyG falls back to torch's own scatter, and GNCE never imports it
     ctx.run_cmd([env_python(ctx.cfg), "-c", "import torch, torch_geometric, pyrdf2vec, gensim; "
                  "print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"])
     for variant in settings(ctx.cfg)["variants"]:

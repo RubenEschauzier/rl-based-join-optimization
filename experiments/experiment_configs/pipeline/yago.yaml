@@ -1,0 +1,42 @@
+# YAGO, the uncapped fast workload (PIPELINE_SPEC stage 7). Paths are those of vw-trainer.
+dataset: yago
+root: data/pipeline/yago
+
+graph:
+  nt: /users/reschauz/fice_test/yago.nt            # 58,276,868 triples, the graph the QLever endpoints serve
+  cache: data/statistics_based_generation/yago     # graph.npz, parsed by the generator
+  endpoints: [http://10.2.32.214:7000, http://10.2.32.214:7001, http://10.2.32.214:7002,
+              http://10.2.32.214:7003, http://10.2.32.214:7004, http://10.2.32.214:7005,
+              http://10.2.32.216:7000, http://10.2.32.216:7001, http://10.2.32.216:7002,
+              http://10.2.32.216:7003, http://10.2.32.216:7004, http://10.2.32.216:7005,
+              http://10.2.32.224:7000, http://10.2.32.224:7001, http://10.2.32.224:7002,
+              http://10.2.32.224:7003, http://10.2.32.224:7004, http://10.2.32.224:7005,
+              http://10.2.32.225:7000, http://10.2.32.225:7001, http://10.2.32.225:7002,
+              http://10.2.32.225:7003, http://10.2.32.225:7004, http://10.2.32.225:7005,
+              http://10.2.32.226:7000, http://10.2.32.226:7001, http://10.2.32.226:7002,
+              http://10.2.32.226:7003, http://10.2.32.226:7004, http://10.2.32.226:7005,
+              http://10.2.32.227:7000, http://10.2.32.227:7001, http://10.2.32.227:7002,
+              http://10.2.32.227:7003, http://10.2.32.227:7004, http://10.2.32.227:7005]
+
+generate:
+  kind: import                                     # 57.8k queries + failed/, generated 2026-11-30 .. 12-03
+  source: data/generated_queries/statistics_based_yago_fast_uncapped
+
+splits:                                            # as yago_unc_split.sh
+  heldout_templates: 0
+  val: 0.1
+  test: generated
+  seed: 0
+
+labels:
+  subquery_timeout_s: 15
+
+methods: [ours, gnce, fice, qlever]
+timeout_s: 60
+
+ours:
+  hcs_fraction: 0.1                                # HCS10
+
+fice:
+  env: /users/reschauz/fice_test/env               # source-built PyG extensions (glibc 2.31), see PIPELINE_SPEC 5.2
+  sync_env: false

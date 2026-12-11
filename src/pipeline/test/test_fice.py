@@ -290,3 +290,16 @@ def test_streaming_factor_graph_matches_theirs(tmp_path):
         print("ok")
     """, tmp_path)
     assert out.strip().splitlines()[-1] == "ok"
+
+
+def test_sync_env_false_uses_env_as_is(tmp_path):
+    """fice.sync_env false: no uv sync (it would replace a hand-built env's packages); a missing env is an error."""
+    env = tmp_path / "env"
+    cfg = {"fice": {"env": str(env), "sync_env": False}}
+    calls = []
+    with pytest.raises(FileNotFoundError):
+        fice.ensure_env(cfg, run=calls.append, log=lambda m: None)
+    (env / "bin").mkdir(parents=True)
+    (env / "bin" / "python").touch()
+    assert fice.ensure_env(cfg, run=calls.append, log=lambda m: None) == env
+    assert calls == []

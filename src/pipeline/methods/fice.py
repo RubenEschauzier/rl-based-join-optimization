@@ -77,6 +77,9 @@ GRAPH_TYPE = "factor"                 # relation_gnn.source of every config they
 DEFAULTS = {
     "variants": list(VARIANTS),
     "env": "external/envs/fice",
+    # false: use fice.env as it is, without uv sync. For an env built by hand: on the VW (glibc 2.31) the locked PyG
+    # extension wheels do not load, so ~/fice_test/env has source builds that a sync would replace.
+    "sync_env": True,
     "export_seed": 0,
     "train": {
         "base_config": "configs/train_full.yaml",   # in their tree; data, output and the keys below replace its own
@@ -141,7 +144,7 @@ def _digest(path):
 
 def setup_inputs(cfg):
     s = settings(cfg)
-    return {"variants": s["variants"], "env": s["env"], "lock": _digest(LOCK / "uv.lock"),
+    return {"variants": s["variants"], "env": s["env"], "sync_env": s["sync_env"], "lock": _digest(LOCK / "uv.lock"),
             "patches": {p: _digest(PATCHES / p) for v in s["variants"] for p in VARIANTS[v]}}
 
 
@@ -154,8 +157,14 @@ def graph_inputs(cfg):
 # fice_setup ------------------------------------------------------------------------------------------------------
 
 def ensure_env(cfg, run=None, log=print):
-    """uv sync of our lock into fice.env, with their pyg-extras, without installing their package."""
+    """uv sync of our lock into fice.env, with their pyg-extras, without installing their package. With
+    fice.sync_env false the env is used as it is (check_setup still tests its imports)."""
     env = repo_path(settings(cfg)["env"])
+    if not settings(cfg)["sync_env"]:
+        if not (env / "bin" / "python").exists():
+            raise FileNotFoundError(f"fice.sync_env is false, but {env} has no bin/python")
+        log(f"fice.sync_env false: using {env} as it is")
+        return env
     cmd = ["uv", "sync", "--frozen", "--no-install-project", "--extra", "pyg-extras", "--project", LOCK]
     if run is not None:
         run(cmd, env={"UV_PROJECT_ENVIRONMENT": str(env)})
@@ -203,7 +212,7 @@ def write_pipeline_datasets(cfg):
 
 
 def run_setup(ctx):
-    ensure_env(ctx.cfg, run=ctx.run_cmd)
+    ensure_env(ctx.cfg, run=ctx.run_cmd, log=ctx.log)
     for variant in settings(ctx.cfg)["variants"]:
         make_code_copy(code_dir(ctx.root, variant), VARIANTS[variant], data_dir(ctx.root), log=ctx.log)
     write_pipeline_datasets(ctx.cfg)
