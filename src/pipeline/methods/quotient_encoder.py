@@ -98,7 +98,9 @@ def check_build(ctx):
 def feature_splits(root, external_names):
     """[(name, raw directory, external?)] of everything featurised."""
     root = Path(root)
-    out = [(d.name, d / "raw", False) for d in sorted((root / "splits").glob("dataset_*")) if (d / "raw").is_dir()]
+    # an empty split (dataset_test_heldout with --heldout-templates 0) is skipped: PyG cannot collate zero graphs
+    out = [(d.name, d / "raw", False) for d in sorted((root / "splits").glob("dataset_*"))
+           if (d / "raw").is_dir() and _records(d / "raw")]
     out += [(f"external_{n}", root / "external_test" / n, True) for n in external_names]
     return out
 

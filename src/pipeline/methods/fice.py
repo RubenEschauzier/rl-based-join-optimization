@@ -63,6 +63,7 @@ from pathlib import Path
 import yaml
 
 from src.pipeline.config import REPO, method_config, repo_path
+from src.pipeline.patching import apply_patch
 
 SUBMODULE = REPO / "external" / "fice"
 PINNED = "172eb35"
@@ -189,7 +190,7 @@ def make_code_copy(target, patches, shared_data, log=print):
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(target, filter="data")
     for patch in patches:
-        subprocess.run(["git", "apply", "--whitespace=nowarn", PATCHES / patch], cwd=target, check=True)
+        apply_patch(target, PATCHES / patch)
         log(f"{target.name}: applied {patch}")
     Path(shared_data).mkdir(parents=True, exist_ok=True)
     (target / "data").symlink_to(Path(shared_data).resolve(), target_is_directory=True)

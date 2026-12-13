@@ -46,6 +46,7 @@ from pathlib import Path
 import yaml
 
 from src.pipeline.config import REPO, method_config, repo_path
+from src.pipeline.patching import apply_patch
 
 SUBMODULE = REPO / "external" / "gnce"
 PINNED = "8111cbf"
@@ -146,7 +147,7 @@ def make_code_copy(target, patches, log=print):
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(target, filter="data")
     for patch in patches:
-        subprocess.run(["git", "apply", "--whitespace=nowarn", PATCHES / patch], cwd=target, check=True)
+        apply_patch(target, PATCHES / patch)
         log(f"{target.name}: applied {patch}")
     (target / "COMMIT").write_text(commit + "\n")
     return target
