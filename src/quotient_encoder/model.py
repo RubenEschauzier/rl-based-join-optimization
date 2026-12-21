@@ -150,7 +150,7 @@ def _round_log2(linear):
 
 
 def transform_moments(ptr, feat, moments, mode, heavy_s1=256.0, hub_degree=1024.0):
-    """E-mom (paper/EGO_HUB_ENCODER_SPEC.md section 9): the incidence moments [nnz, 6] (log1p of count,
+    """E-mom (paper/LOCAL_HUB_ENCODER_SPEC.md section 9): the incidence moments [nnz, 6] (log1p of count,
     sum d_rev, sum d_rev^2, sum d_rev^3, max d_rev, max total degree), changed at load time. The count is
     kept in every mode (it is d_f(e), known from the store's statistics).
       count_only:  the other five moments zeroed.

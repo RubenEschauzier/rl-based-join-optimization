@@ -1,4 +1,4 @@
-# E8j / E-mom (paper/EGO_HUB_ENCODER_SPEC.md section 9): the pipeline's YAGO ours run
+# E8j / E-mom (paper/LOCAL_HUB_ENCODER_SPEC.md section 9): the pipeline's YAGO ours run
 # qf_hcs10-13-12-2026-17-06-35 (exact moments, best epoch 45, val 1.0842) with moments count_only at load time.
 data:
   dataset_train: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/methods/ours/features/dataset_train
