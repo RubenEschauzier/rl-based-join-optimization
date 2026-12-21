@@ -61,7 +61,10 @@ def build_model(cfg, device):
     decoder = ModelFactory(cfg["model_config"]).load_gine_conv()
     model = JointQuotientEstimator(encoder, decoder, mode=joint_cfg["mode"], embed_slice=joint_cfg["embed_slice"],
                                    use_pair_stats=joint_cfg["use_pair_stats"], use_qc_edge=joint_cfg["use_qc_edge"],
-                                   pred_pairs_path=Path(cfg["index"]["directory"]) / "pred_pairs.npz")
+                                   pred_pairs_path=Path(cfg["index"]["directory"]) / "pred_pairs.npz",
+                                   overlap_feature=joint_cfg.get("overlap_feature", "none"),
+                                   overlap_graph=joint_cfg.get("overlap_graph"),
+                                   hub_threshold=joint_cfg.get("hub_threshold", 1024))
     model.to(device)
     if not enc_cfg.get("incidence_on_gpu", True):            # keep the 1 GB incidence CSR in host memory
         for name in ("inc_ptr", "inc_feat", "inc_super", "inc_moments"):

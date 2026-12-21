@@ -10,6 +10,11 @@ exact moments of e's rows on (p, out) ((p, in)) to its predicate embedding.
 use_pair_stats: every two patterns meeting at a variable k (features f1, f2 at k) initialise the decoder's
 pair state at their other ends (a, b) with pred_pairs[f1, f2].
 
+overlap_feature ("none" | "hub" | "exact"): a variable ?x pinned by two or more constant patterns can only take
+values in X = the intersection of their neighbour sets N_f(c). Its node embedding gets overlap_proj of
+[log1p |X|, log1p |X & hubs|, 1] ("exact", an oracle that reads the data graph) or [0, log1p |X & hubs|, 1] ("hub":
+what the constants' hub signatures give, hubs = total degree > hub_threshold).
+
 forward(batch, tables=...) uses materialised H_V / H_R instead of the encoder (planning-time path).
 """
 from __future__ import annotations
@@ -48,10 +53,50 @@ def pattern_pairs(edge_index, edge_attr, edge_pred_id, node_entity_id, n_predica
     return src[i1], src[i2], feature[i1], feature[i2]
 
 
+class PinOverlap:
+    """|X| and |X & hubs| of pinned variables, read from the data graph (graph.npz, CSR sorted by (p, neighbour))."""
+
+    def __init__(self, graph_path, hub_threshold):
+        g = np.load(graph_path)
+        self.out = (g["out_ptr"], g["out_p"], g["out_o"])
+        self.inc = (g["in_ptr"], g["in_p"], g["in_s"])
+        degree = np.diff(self.out[0]) + np.diff(self.inc[0])
+        self.hub = degree > hub_threshold
+        self.cache = {}
+
+    def _neighbours(self, c, p, outgoing):
+        ptr, ps, vs = self.out if outgoing else self.inc
+        a, b = ptr[c], ptr[c + 1]
+        row = ps[a:b]
+        return vs[a + np.searchsorted(row, p, "left"):a + np.searchsorted(row, p, "right")]
+
+    def sizes(self, pins):
+        """pins: sorted tuple of (constant, predicate, outgoing from the constant)."""
+        hit = self.cache.get(pins)
+        if hit is None:
+            sets = sorted((self._neighbours(*pin) for pin in set(pins)), key=len)
+            X = sets[0]
+            for other in sets[1:]:                       # neighbour slices are sorted
+                if len(X) == 0:
+                    break
+                pos = np.searchsorted(other, X).clip(max=max(len(other) - 1, 0))
+                X = X[(other[pos] == X)] if len(other) else X[:0]
+            hit = (len(X), int(self.hub[X].sum()))
+            self.cache[pins] = hit
+        return hit
+
+
 class JointQuotientEstimator(nn.Module):
     def __init__(self, encoder, decoder, mode="replace", embed_slice=(8, 136), use_pair_stats=True,
-                 use_qc_edge=True, pred_pairs_path=None):
+                 use_qc_edge=True, pred_pairs_path=None, overlap_feature="none", overlap_graph=None,
+                 hub_threshold=1024):
         super().__init__()
+        if overlap_feature not in ("none", "hub", "exact"):
+            raise ValueError(f"overlap_feature must be 'none', 'hub' or 'exact', got {overlap_feature!r}")
+        self.overlap_feature = overlap_feature
+        self.pin_overlap = PinOverlap(overlap_graph, hub_threshold) if overlap_feature != "none" else None
+        if self.pin_overlap is not None:
+            self.overlap_proj = nn.Linear(3, encoder.hidden)
         if mode not in ("replace", "concat"):
             raise ValueError(f"mode must be 'replace' or 'concat', got {mode!r}")
         self.encoder, self.decoder, self.mode = encoder, decoder, mode
@@ -89,6 +134,8 @@ class JointQuotientEstimator(nn.Module):
         d = H_R.shape[1]
         node_emb = H_R.new_zeros(len(ids), d)
         node_emb[valid] = H_V[inverse]
+        if self.pin_overlap is not None:
+            node_emb = node_emb + self.overlap_proj(self.pinned_features(batch))
         p = batch.edge_pred_id
         edge_emb = torch.where((p >= 0)[:, None], H_R[p.clamp(min=0)], torch.zeros_like(H_R[p.clamp(min=0)]))
         if self.use_qc_edge:
@@ -105,6 +152,26 @@ class JointQuotientEstimator(nn.Module):
                     m = self.encoder.qc_moments(rows, local[end][has], p[has] + offset)
                     edge_emb[has] = edge_emb[has] + proj(m)
         return node_emb, edge_emb
+
+    def pinned_features(self, batch):
+        """[n_nodes, 3]: per variable pinned by >= 2 constant patterns [log1p |X| (exact mode only),
+        log1p |X & hubs|, 1]; zeros elsewhere. Each pattern has an edge from each end, so the edges from a
+        constant to a variable list every pin once."""
+        src, dst = (t.cpu().numpy() for t in batch.edge_index)
+        ent = batch.node_entity_id.cpu().numpy()
+        p = batch.edge_pred_id.cpu().numpy()
+        forward = (batch.edge_attr[:, -1] > 0).cpu().numpy()       # forward: src is the subject
+        keep = (ent[src] >= 0) & (ent[dst] == -1) & (p >= 0)
+        pins = {}
+        for c, var, pred, out in zip(ent[src[keep]], dst[keep], p[keep], forward[keep]):
+            pins.setdefault(int(var), []).append((int(c), int(pred), bool(out)))
+        feats = np.zeros((len(ent), 3), dtype=np.float32)
+        for var, ps in pins.items():
+            if len(ps) < 2:
+                continue
+            size, hubs = self.pin_overlap.sizes(tuple(sorted(ps)))
+            feats[var] = (np.log1p(size) if self.overlap_feature == "exact" else 0.0, np.log1p(hubs), 1.0)
+        return torch.as_tensor(feats, device=batch.x.device)
 
     def forward(self, batch, tables=None):
         node_emb, edge_emb = self.embeddings(batch, tables)
