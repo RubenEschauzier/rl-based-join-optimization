@@ -19,6 +19,13 @@ runs as a subprocess (this module's CLI), so the graph's memory is returned when
 
 External test queries whose count was flagged (y null) are featurised with y = -1 and kept: nothing in prepare
 reads test labels, and whether they count is decided at evaluation.
+
+train (PIPELINE_SPEC section 7, build stage 8):
+- train_ours: src.quotient_encoder.pretrain with `ours.train.base_config` (default the HCS10 YAGO config), its index
+  and data paths replaced by this root's (methods/ours/index, methods/ours/features, labels/), its output under
+  methods/ours/runs/, `ours.train.overrides` merged over it. The best epoch (lowest val_loss) goes to
+  methods/ours/trained.json, with the last epoch's values next to it (the HCS10 reference, 1.090 / 0.623, is its
+  last epoch; its best, epoch 48, is 1.0875 / 0.625).
 """
 import argparse
 import json
@@ -27,9 +34,20 @@ import shutil
 import sys
 from pathlib import Path
 
-from src.pipeline.config import method_config, repo_path
+import yaml
 
-DEFAULTS = {"hcs_fraction": 0.1}
+from src.pipeline.config import deep_merge, method_config, repo_path
+from src.pipeline.trained import drop_trained, new_run_dir, record_trained, require_prepared, run_dirs
+
+DEFAULTS = {
+    "hcs_fraction": 0.1,
+    "train": {
+        "base_config": "experiments/experiment_configs/quotient_encoder/qf_hcs10_yago_fast_uncapped.yaml",
+        "overrides": {},          # merged over the base config (e.g. {training: {n_epoch: 30}})
+        # smoke tests only (pretrain's --epochs / --max-train / --max-steps); None for a real run
+        "epochs": None, "max_train": None, "max_steps": None,
+    },
+}
 INDEX_FILES = ("quotient_graph.npz", "entity_incidence.npz", "pred_pairs.npz")
 NO_COUNT = -1                     # y of a flagged external test query in the features
 
@@ -53,7 +71,7 @@ def _graph_args(cfg):
 
 def index_inputs(cfg):
     nt, cache = graph_paths(cfg)
-    return {"ours": settings(cfg), "nt": nt, "cache": str(cache)}
+    return {"ours": {"hcs_fraction": settings(cfg)["hcs_fraction"]}, "nt": nt, "cache": str(cache)}
 
 
 def hcs_path(ctx):
@@ -133,6 +151,84 @@ def check_featurise(ctx):
         if got != expected:
             raise RuntimeError(f"{name}: {got:,} featurised queries, expected {expected:,}")
         ctx.log(f"{name}: {got:,} queries")
+
+
+# train (stage 8) -------------------------------------------------------------------------------------------------
+
+PREPARED = ("qf_build", "featurise_scalar", "labels")
+
+
+def train_inputs(cfg):
+    t = settings(cfg)["train"]
+    with open(repo_path(t["base_config"])) as f:
+        return {"train": t, "base_config": yaml.safe_load(f)}
+
+
+def runs_dir(root):
+    return Path(root) / "methods" / "ours" / "runs"
+
+
+def write_train_config(cfg, out_path):
+    """The base QF config with this root's index, features and labels, and its output under methods/ours/runs/."""
+    t = settings(cfg)["train"]
+    root = Path(cfg["root"])
+    with open(repo_path(t["base_config"])) as f:
+        qf = yaml.safe_load(f)
+    features = root / "methods" / "ours" / "features"
+    qf["index"] = {"directory": str(root / "methods" / "ours" / "index")}
+    qf["data"] = {"dataset_train": str(features / "dataset_train"), "dataset_val": str(features / "dataset_val"),
+                  "subquery_labels_train": str(root / "labels" / "subquery_labels_train.json"),
+                  "subquery_labels_val": str(root / "labels" / "subquery_labels_val.json")}
+    qf["model_config"] = str(repo_path(qf["model_config"]))
+    qf["training"]["output_root"] = str(runs_dir(root))
+    qf = deep_merge(qf, t["overrides"])
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(yaml.safe_dump(qf, sort_keys=False))
+    return out_path, qf
+
+
+def best_epoch(progress):
+    """(epoch, {metric: value at that epoch}) at the lowest val_loss of a train_progress.json."""
+    losses = progress["val_loss"]
+    epoch = min(range(len(losses)), key=lambda i: losses[i])
+    return epoch, {k: v[epoch] for k, v in progress.items() if len(v) > epoch}
+
+
+def run_train(ctx):
+    require_prepared(ctx, PREPARED)
+    drop_trained(ctx.root, "ours", "ours")
+    t = settings(ctx.cfg)["train"]
+    config, qf = write_train_config(ctx.cfg, runs_dir(ctx.root) / "train_config.yaml")
+    name = qf["training"]["name"]
+    before = run_dirs(runs_dir(ctx.root), f"{name}-*")
+    cmd = [sys.executable, "-m", "src.quotient_encoder.pretrain", "--config", config]
+    for flag, key in (("--epochs", "epochs"), ("--max-train", "max_train"), ("--max-steps", "max_steps")):
+        if t[key]:
+            cmd += [flag, t[key]]
+    ctx.run_cmd(cmd)
+    run = new_run_dir(runs_dir(ctx.root), before, f"{name}-*")
+    progress = json.loads((run / "train_progress.json").read_text())
+    epoch, values = best_epoch(progress)
+    entry = record_trained(ctx.root, "ours", "ours", {
+        "run_dir": str(run), "checkpoint": str(run / f"epoch-{epoch}" / "model"), "config": str(run / "config.yaml"),
+        "best_epoch": epoch, "epochs": len(progress["val_loss"]), "val": values,
+        "val_last_epoch": {k: v[-1] for k, v in progress.items() if v}})
+    ctx.log(f"best epoch {epoch}: val_loss {values['val_loss']:.4f}, val_sub_loss {values.get('val_sub_loss')}"
+            f" -> {entry['checkpoint']}")
+
+
+def check_train(ctx):
+    import math
+    from src.pipeline.trained import read_trained
+    entry = read_trained(ctx.root, "ours").get("ours")
+    if entry is None:
+        raise RuntimeError("no trained.json entry for ours")
+    missing = [f for f in ("encoder.pt", "joint.pt", "embedding_model.pt") if not (Path(entry["checkpoint"]) / f).exists()]
+    if missing:
+        raise RuntimeError(f"{entry['checkpoint']}: {missing} missing")
+    if not math.isfinite(entry["val"]["val_loss"]):
+        raise RuntimeError(f"val_loss is {entry['val']['val_loss']}")
 
 
 # CLI -------------------------------------------------------------------------------------------------------------

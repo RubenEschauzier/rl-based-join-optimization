@@ -26,7 +26,16 @@ Steps:
 - gnce_embeddings: every constant subject and object of every exported query has an embedding (GNCE raises
   KeyError otherwise; a predicate without one gets a fixed random vector there, which is only counted here).
 
-train (stage 8) uses `write_train_config` and `run_train`.
+train (PIPELINE_SPEC section 7, build stage 8):
+- train_gnce_env: the environment training runs in. Their lockfile pins CPU torch 1.13.1; `gnce.train_env` syncs
+  the same lock into a second env (external/envs/gnce_cuda) and swaps in the CUDA build of that same torch version
+  (1.13.1+cu117), so prepare's env stays as locked. If the swap or a CUDA probe fails, training falls back to
+  prepare's env on the CPU and the reason is recorded. `gnce.train_env.torch: null` skips the swap (CPU).
+  -> methods/gnce/train_env.json
+- train_gnce_drop, train_gnce_censored: their scripts/train.py (write_train_config, run_train) on the variant's
+  export, on the device train_gnce_env found. Their best_model.pt (lowest validation loss over full and
+  sub-queries) goes to methods/gnce/trained.json, with the q-error of the validation full queries at that epoch
+  (from their val_predictions, in E1's definition) for the comparison with GNCE-sq in E1.
 
     python -m src.pipeline.methods.gnce export --root ROOT [--external NAME ...] [--seed 0]
     python -m src.pipeline.methods.gnce embeddings --root ROOT --dataset NAME
@@ -47,6 +56,8 @@ import yaml
 
 from src.pipeline.config import REPO, method_config, repo_path
 from src.pipeline.patching import apply_patch
+from src.pipeline.trained import (drop_trained, format_qerror, new_run_dir, qerror_summary, read_trained,
+                                  record_trained, require_prepared, run_dirs)
 
 SUBMODULE = REPO / "external" / "gnce"
 PINNED = "8111cbf"
@@ -64,7 +75,12 @@ DEFAULTS = {
     # their configs/gnce_example.yaml, with our train / val split instead of train_ratio
     "train": {"epochs": 40, "learning_rate": 0.0001, "weight_decay": 0.0, "batch_size": 32, "seed": 42,
               "device": "auto", "random_embeddings": False, "use_occurrence": True, "max_occurrence": None,
-              "save_every": 5},
+              "save_every": 5,
+              "num_queries": [-1, -1]},     # first n train / val queries (smoke tests); -1 all
+    # train_gnce_env: their lock synced into `path`, then torch swapped for the CUDA build of the same version.
+    # torch null: train in prepare's env (CPU torch).
+    "train_env": {"path": "external/envs/gnce_cuda", "torch": "1.13.1+cu117",
+                  "index": "https://download.pytorch.org/whl/cu117"},
 }
 
 
@@ -392,16 +408,154 @@ def write_train_config(cfg, variant, out_path, overrides=None, num_queries=(-1, 
     return out_path
 
 
-def run_train(cfg, variant, config_path, run_name, run=None):
-    """Their scripts/train.py in the variant's code copy. The dataset cache is cleared first: GNCE keys it on file
-    names only, so a changed export or embedding file would otherwise be read from the old cache."""
+def run_train(cfg, variant, config_path, run_name, run=None, python=None):
+    """Their scripts/train.py in the variant's code copy (with `python`, default prepare's env). The dataset cache is
+    cleared first: GNCE keys it on file names only, so a changed export or embedding file would otherwise be read
+    from the old cache."""
     code = code_dir(cfg["root"], variant)
     shutil.rmtree(code / "src" / "gnce_data", ignore_errors=True)
-    cmd = [env_python(cfg), "scripts/train.py", "--config", config_path, "--run-name", run_name]
+    cmd = [python or env_python(cfg), "scripts/train.py", "--config", config_path, "--run-name", run_name]
     env = {"PYTHONPATH": str(code), "MPLBACKEND": "Agg"}
     if run is not None:
         return run(cmd, cwd=code, env=env)
     subprocess.run([str(c) for c in cmd], cwd=code, env={**os.environ, **env}, check=True)
+
+
+# train steps -----------------------------------------------------------------------------------------------------
+
+PREPARED = ("gnce_setup", "gnce_export", "gnce_embeddings")
+RUN_NAME = "train"
+PROBE = """
+import json, torch, torch_geometric
+out = {"torch": torch.__version__, "torch_cuda": torch.version.cuda, "cuda": False}
+try:
+    if torch.cuda.is_available():
+        x = torch.ones(8, dtype=torch.float64, device="cuda")
+        out["cuda"] = float((x * 2).sum()) == 16.0
+        out["gpu"] = torch.cuda.get_device_name(0)
+except Exception as e:
+    out["cuda_error"] = repr(e)
+print("GNCE_ENV " + json.dumps(out), flush=True)
+"""
+
+
+def train_env_inputs(cfg):
+    return {"train_env": settings(cfg)["train_env"], "lock": _digest(SUBMODULE / "uv.lock")}
+
+
+def train_env_path(root):
+    return method_dir(root) / "train_env.json"
+
+
+def probe_env(python, log):
+    out = subprocess.run([str(python), "-c", PROBE], capture_output=True, text=True)
+    for line in (out.stdout + out.stderr).splitlines():
+        log(line)
+    found = [line for line in out.stdout.splitlines() if line.startswith("GNCE_ENV ")]
+    if out.returncode != 0 or not found:
+        raise RuntimeError(f"{python}: torch does not import (exit {out.returncode})")
+    return json.loads(found[-1][len("GNCE_ENV "):])
+
+
+def build_cuda_env(cfg, run):
+    """Their lock synced into train_env.path, then torch replaced by train_env.torch from train_env.index."""
+    te = settings(cfg)["train_env"]
+    env = repo_path(te["path"])
+    run(["uv", "sync", "--frozen", "--no-install-project", "--no-install-package", "torch-scatter",
+         "--project", SUBMODULE], env={"UV_PROJECT_ENVIRONMENT": str(env)})
+    run(["uv", "pip", "install", "--python", env / "bin" / "python", "--no-deps", "--reinstall",
+         f"torch=={te['torch']}", "--index-url", te["index"]])
+    return env / "bin" / "python"
+
+
+def run_train_env(ctx):
+    te = settings(ctx.cfg)["train_env"]
+    report = {"requested": te, "fallback": None}
+    python = env_python(ctx.cfg)
+    if te.get("torch"):
+        try:
+            cuda_python = build_cuda_env(ctx.cfg, ctx.run_cmd)
+            probe = probe_env(cuda_python, ctx.log)
+            if not probe["cuda"]:
+                raise RuntimeError(f"CUDA does not work in {cuda_python}: {probe}")
+            python = cuda_python
+        except Exception as e:                      # the user's rule (2026-12-13): GPU if it loads, else CPU
+            report["fallback"] = str(e)
+            ctx.log(f"WARNING: no CUDA env for GNCE ({e}); training falls back to {python} on the CPU")
+    probe = probe_env(python, ctx.log)
+    report.update(python=str(python), device="cuda" if probe["cuda"] else "cpu", probe=probe)
+    _write_json(train_env_path(ctx.root), report)
+    ctx.log(f"GNCE trains with {python} on {report['device']} (torch {probe['torch']})")
+
+
+def check_train_env(ctx):
+    report = json.loads(train_env_path(ctx.root).read_text())
+    if not Path(report["python"]).exists():
+        raise RuntimeError(f"{report['python']} missing")
+
+
+def runs_dir(root, variant):
+    return method_dir(root) / "runs" / variant
+
+
+def val_qerror(root, variant, pred_dir, n_val=None):
+    """q-error at one epoch of their val_predictions: full queries, and every uncensored labelled (sub-)query of
+    two or more patterns. Their validation loader keeps the export's order (one dataset, no shuffle); checked
+    against the exported y."""
+    import numpy as np
+    root = Path(root)
+    records = json.loads(export_path(root, variant, "val").read_text())
+    preds, gts = np.load(Path(pred_dir) / "preds.npy"), np.load(Path(pred_dir) / "gts.npy")
+    if n_val is not None and 0 <= n_val < len(records):        # num_queries: their loader keeps the first n
+        records = records[:n_val]
+    ys = np.array([r["y"] for r in records], dtype=np.float32)
+    if len(preds) != len(records) or not np.allclose(gts, ys, rtol=1e-6):
+        raise RuntimeError(f"{pred_dir}: predictions are not in the export's order ({len(preds)} vs {len(records)})")
+    full_keys = {_key(r["query"]) for r in _read_raw(root / "splits" / "dataset_val" / "raw")}
+    full = np.array([r["query"][0] in full_keys for r in records])
+    size = np.array([len(r["triples"]) for r in records])
+    censored = np.array([bool(r.get("censored")) for r in records])
+    keep = (size >= 2) & ~censored
+    return {"full": qerror_summary(preds[full], ys[full]), "all_size_ge2": qerror_summary(preds[keep], ys[keep])}
+
+
+def train_inputs(cfg):
+    s = settings(cfg)
+    return {"train": s["train"], "patches": setup_inputs(cfg)["patches"]}
+
+
+def make_train_run(variant):
+    def run(ctx):
+        require_prepared(ctx, PREPARED)
+        drop_trained(ctx.root, "gnce", variant)
+        env = json.loads(train_env_path(ctx.root).read_text())
+        t = settings(ctx.cfg)["train"]
+        device = env["device"] if t["device"] == "auto" else t["device"]
+        out = runs_dir(ctx.root, variant)
+        config = write_train_config(ctx.cfg, variant, out / "train_config.yaml", overrides={"device": device},
+                                    num_queries=tuple(t["num_queries"]))
+        before = run_dirs(out, f"{RUN_NAME}_*")
+        run_train(ctx.cfg, variant, config, RUN_NAME, run=ctx.run_cmd, python=env["python"])
+        run_dir = new_run_dir(out, before, f"{RUN_NAME}_*")
+        progress = json.loads((run_dir / "training_progress.json").read_text())
+        best = min(progress, key=lambda m: m["val_loss"])
+        epoch = int(best["epoch"])
+        qerr = val_qerror(ctx.root, variant, run_dir / "val_predictions" / f"epoch_{epoch:04d}",
+                          n_val=t["num_queries"][1])
+        record_trained(ctx.root, "gnce", variant, {
+            "run_dir": str(run_dir), "checkpoint": str(run_dir / "checkpoints" / "best_model.pt"),
+            "config": str(config), "best_epoch": epoch, "epochs": len(progress), "device": device,
+            "python": env["python"], "val": best, "val_qerror": qerr})
+        ctx.log(f"best epoch {epoch}: val_loss {best['val_loss']:.4f}; full queries {format_qerror(qerr['full'])}")
+    return run
+
+
+def make_train_check(variant):
+    def check(ctx):
+        entry = read_trained(ctx.root, "gnce").get(variant)
+        if entry is None or not Path(entry["checkpoint"]).exists():
+            raise RuntimeError(f"{variant}: no trained checkpoint")
+    return check
 
 
 # CLI -------------------------------------------------------------------------------------------------------------

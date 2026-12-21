@@ -42,7 +42,12 @@ Steps:
     and the item takes part in the regression loss only (decided 2026-12-10). No extra counting.
   -> methods/fice/data/<set>/raw/queries.json, methods/fice/export/summary.json
 
-train (stage 8) uses `write_train_config` and `run_train`.
+train (PIPELINE_SPEC section 7, build stage 8):
+- train_fice_drop, train_fice_censored: their scripts/train.py (write_train_config, run_train) on the variant's
+  regression sets. "FICE" is train_full.yaml with the embedding GNN switched back on (FICE as published; their file
+  is the "ablation-no-embedding" run) and plain regression, no ranking loss (decided 2026-12-13). Their newest
+  best_model*.pt (lowest validation loss) goes to methods/fice/trained.json: their save_checkpoint never overwrites,
+  so best_model.pt is the first best and a later one is best_model_<n>.pt.
 
     python -m src.pipeline.methods.fice export --root ROOT --dataset NAME [--variants ...] [--seed 0]
 """
@@ -64,6 +69,8 @@ import yaml
 
 from src.pipeline.config import REPO, method_config, repo_path
 from src.pipeline.patching import apply_patch
+from src.pipeline.trained import (drop_trained, new_run_dir, read_trained, record_trained, require_prepared,
+                                  run_dirs)
 
 SUBMODULE = REPO / "external" / "fice"
 PINNED = "172eb35"
@@ -86,8 +93,9 @@ DEFAULTS = {
         "base_config": "configs/train_full.yaml",   # in their tree; data, output and the keys below replace its own
         "ranking": False,                           # train on the ranking sets (their ranking loss) instead
         "epochs": 100, "batch_size": 32, "device": "auto", "seed": 42,
+        "num_queries": [-1, -1],                    # first n train / val queries (smoke tests); -1 all
         # any other key of their Config. train_full.yaml has the embedding GNN off (its run name says
-        # "ablation-no-embedding"); FICE as published has it on. Which config the paper trains is open (stage 8).
+        # "ablation-no-embedding"); FICE as published has it on, and that is "FICE" (decided 2026-12-13).
         "overrides": {"disable_embedding_gnn": False},
     },
 }
@@ -537,6 +545,74 @@ def run_train(cfg, variant, config_path, run=None):
     if run is not None:
         return run(cmd, cwd=code, env=env)
     subprocess.run([str(c) for c in cmd], cwd=code, env={**os.environ, **env}, check=True)
+
+
+# train steps -----------------------------------------------------------------------------------------------------
+
+PREPARED = ("fice_setup", "fice_graph", "fice_export")
+BEST_LINE = re.compile(r"New best model saved with test loss: ([0-9.eE+-]+|nan|inf)")
+EPOCH_LINE = re.compile(r"Epoch (\d+)/(\d+) - Train Loss: ([0-9.eE+-]+|nan), \S+ Loss: ([0-9.eE+-]+|nan)")
+
+
+def runs_dir(root, variant):
+    return method_dir(root) / "runs" / variant
+
+
+def train_inputs(cfg):
+    s = settings(cfg)
+    return {"train": s["train"], "patches": setup_inputs(cfg)["patches"]}
+
+
+def run_summary(run_dir):
+    """Epoch losses and the best validation loss from their logs (their metric CSVs differ by version)."""
+    text = "\n".join(p.read_text(errors="replace") for p in sorted((Path(run_dir) / "logs").glob("*.log")))
+    epochs = [{"epoch": int(m.group(1)), "train_loss": float(m.group(3)), "val_loss": float(m.group(4))}
+              for m in EPOCH_LINE.finditer(text)]
+    best = [float(m.group(1)) for m in BEST_LINE.finditer(text)]
+    out = {"epochs": len(epochs), "best_val_loss": min(best) if best else None}
+    if epochs:
+        b = min(epochs, key=lambda e: e["val_loss"])
+        out.update(best_epoch=b["epoch"], val=b, last=epochs[-1])
+    return out
+
+
+def best_checkpoint(run_dir):
+    """Their newest best model: save_checkpoint never overwrites, so best_model.pt is the first best and each later
+    one is best_model_0.pt, best_model_1.pt, ..."""
+    def rank(path):
+        m = re.fullmatch(r"best_model(?:_(\d+))?\.pt", path.name)
+        return -1 if m is None or m.group(1) is None else int(m.group(1))
+    found = [p for p in (Path(run_dir) / "checkpoints").glob("best_model*.pt")
+             if re.fullmatch(r"best_model(_\d+)?\.pt", p.name)]
+    if not found:
+        raise FileNotFoundError(f"no best_model*.pt in {run_dir}/checkpoints")
+    return max(found, key=rank)
+
+
+def make_train_run(variant):
+    def run(ctx):
+        require_prepared(ctx, PREPARED)
+        drop_trained(ctx.root, "fice", variant)
+        t = settings(ctx.cfg)["train"]
+        out = runs_dir(ctx.root, variant)
+        config = write_train_config(ctx.cfg, variant, out / "train_config.yaml", num_queries=tuple(t["num_queries"]))
+        before = run_dirs(out, "run_*")
+        run_train(ctx.cfg, variant, config, run=ctx.run_cmd)
+        run_dir = new_run_dir(out, before, "run_*")
+        summary = run_summary(run_dir)
+        entry = record_trained(ctx.root, "fice", variant, {
+            "run_dir": str(run_dir), "checkpoint": str(best_checkpoint(run_dir)),
+            "config": str(config), "ranking": bool(t["ranking"]), **summary})
+        ctx.log(f"{summary['epochs']} epochs, best val loss {summary['best_val_loss']} -> {entry['checkpoint']}")
+    return run
+
+
+def make_train_check(variant):
+    def check(ctx):
+        entry = read_trained(ctx.root, "fice").get(variant)
+        if entry is None or not Path(entry["checkpoint"]).exists():
+            raise RuntimeError(f"{variant}: no trained checkpoint")
+    return check
 
 
 # CLI -------------------------------------------------------------------------------------------------------------
