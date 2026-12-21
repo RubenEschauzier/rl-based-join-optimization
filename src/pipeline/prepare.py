@@ -7,7 +7,7 @@ import argparse
 import sys
 
 from src.pipeline import external_test, shared
-from src.pipeline.methods import fice, gnce
+from src.pipeline.methods import fice, gcare, gnce
 from src.pipeline.methods import quotient_encoder as qf
 from src.pipeline.config import ConfigError, load_config
 from src.pipeline.runner import Runner, StepFailed
@@ -56,6 +56,9 @@ def build_registry():
              inputs=fice.graph_inputs))
     add(Step("fice_export", fice.run_export, needs=("fice_setup", "labels", "stats"), method="fice",
              check=fice.check_export, inputs=_section("fice")))
+    # gcare: G-CARE's non-learned estimators, official code (src/pipeline/methods/gcare.py, paper/GCARE_SPEC.md)
+    add(Step("gcare_setup", gcare.run_setup, method="gcare", check=gcare.check_setup, inputs=gcare.setup_inputs))
+    add(Step("gcare_graph", gcare.run_graph, method="gcare", check=gcare.check_graph, inputs=gcare.graph_inputs))
     # e8f (optional, internal ablation)
     add(Step("e8f_rdf2vec", _not_built("e8f"), needs=("splits", "external_test"), method="e8f",
              inputs=_section("e8f")))

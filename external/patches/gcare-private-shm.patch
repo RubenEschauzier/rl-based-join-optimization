@@ -1,0 +1,20 @@
+diff --git a/src/main.cc b/src/main.cc
+index 41723fa..2f00097 100644
+--- a/src/main.cc
++++ b/src/main.cc
+@@ -146,9 +146,13 @@ int main(int argc, char** argv) {
+     string err_fn = output_str + ".err";
+     std::fstream err_fout;
+     err_fout.open(err_fn.c_str(), std::fstream::out);
+-    key_t key = ftok("shmfile",65);
+-    int shmid = shmget(key,sizeof(QueryResult),0666|IPC_CREAT);
++    // patched (gcare-private-shm): a segment of this process only. ftok("shmfile") returns -1 when no file
++    // "shmfile" exists, so every G-CARE process on the machine shared one segment and concurrent runs read each
++    // other's estimates. Marked for removal at once: it lives while attached, children inherit the attachment.
++    int shmid = shmget(IPC_PRIVATE,sizeof(QueryResult),0600|IPC_CREAT);
++    if (shmid < 0) { perror("shmget"); return -1; }
+     QueryResult *query_result = (QueryResult*) shmat(shmid,(void*)0,0); 
++    shmctl(shmid,IPC_RMID,NULL);
+     for (auto& dir_entry : fs::recursive_directory_iterator(input_str.c_str())) {
+       if (dir_entry.path().string().find_last_of(".txt") + 1 != dir_entry.path().string().length()) continue;
+       std::cout << "Estimator for " << dir_entry.path().string() << "\n";

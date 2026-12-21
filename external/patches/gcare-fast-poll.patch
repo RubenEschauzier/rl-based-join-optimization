@@ -1,0 +1,13 @@
+diff --git a/src/main.cc b/src/main.cc
+index fb9abd9..6a0d0d9 100644
+--- a/src/main.cc
++++ b/src/main.cc
+@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
+             auto chkpt = Clock::now();
+             while (true) {
+               int child_status = 0;
+-              usleep(100000); // sleep 0.1 second
++              usleep(1000); // patched (gcare-fast-poll): 1 ms, was 0.1 s per repetition
+               int wait_result = waitpid(child_pid, &child_status, WNOHANG);
+               if (wait_result != 0 && WIFEXITED(child_status)) {
+                 if (query_result->est > -1e9) {

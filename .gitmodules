@@ -10,3 +10,6 @@
 [submodule "external/bgpgen"]
 	path = external/bgpgen
 	url = https://github.com/DE-TUM/rdf-subgraph-sampler
+[submodule "external/gcare"]
+	path = external/gcare
+	url = https://github.com/yspark-dblab/gcare

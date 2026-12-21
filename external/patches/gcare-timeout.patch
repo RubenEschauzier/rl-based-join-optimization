@@ -1,0 +1,23 @@
+diff --git a/src/main.cc b/src/main.cc
+index 2f00097..fb9abd9 100644
+--- a/src/main.cc
++++ b/src/main.cc
+@@ -139,6 +139,9 @@ int main(int argc, char** argv) {
+     g.ReadBinary(data_str.c_str());
+     estimator->ReadSummary(summary_str.c_str());
+     int num_iter  = vm["iteration"].as<int>();
++    // patched (gcare-timeout): per-repetition timeout from GCARE_TIMEOUT_MS, default their 5 minutes
++    double timeout_ms = 5 * 60 * 1000.0;
++    if (getenv("GCARE_TIMEOUT_MS") != nullptr) timeout_ms = std::stod(string(getenv("GCARE_TIMEOUT_MS")));
+     namespace fs = std::experimental::filesystem;
+     std::fstream fout;
+     string output_fn = output_str; 
+@@ -193,7 +196,7 @@ int main(int argc, char** argv) {
+                 //throw Estimator::ErrCode::UNKNOWN;
+               }
+               double elapsed_milliseconds = (double) (Clock::now() - chkpt).count() / 1000000;
+-              if (elapsed_milliseconds > 5 * 60 * 1000.0) {
++              if (elapsed_milliseconds > timeout_ms) {
+                 kill(child_pid,SIGKILL);
+                 std::cout << "timeout\n";
+                 do {

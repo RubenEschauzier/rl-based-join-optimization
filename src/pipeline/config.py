@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-KNOWN_METHODS = ("ours", "gnce", "fice", "qlever", "e8f")
+KNOWN_METHODS = ("ours", "gnce", "fice", "qlever", "gcare", "e8f")
 GENERATE_KINDS = ("ours", "import", "bgpgen")
 
 DEFAULTS = {
