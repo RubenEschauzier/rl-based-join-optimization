@@ -183,8 +183,12 @@ class Instantiator:
     """
 
     def __init__(self, graph, statistics, max_pattern_matches=1_000_000, max_candidates=2000, max_restarts=30,
-                 off_stratum_weight=0.02, direction_preference=3.0, big_pattern_rows=None):
+                 off_stratum_weight=0.02, direction_preference=3.0, big_pattern_rows=None,
+                 neighbour_cache_ids=5_000_000):
         self.graph, self.statistics = graph, statistics
+        # sorted distinct neighbours of high-degree entities, for the closing check (same results as np.isin;
+        # PIPELINE_SPEC 4.2: the check was half of flower's time)
+        self._neighbour_cache, self._cache_ids, self._cache_limit = {}, 0, neighbour_cache_ids
         self.max_pattern_matches = max_pattern_matches
         # Patterns over max_pattern_matches are allowed while together they match at most this many
         # triples (a quota per query, in rows): one huge predicate between two variables, or a few
@@ -201,7 +205,7 @@ class Instantiator:
         counts = statistics.counts.astype(np.float64)
         self.fanout_from_subject = counts / np.maximum(statistics.distinct_subjects, 1)
         self.fanout_from_object = counts / np.maximum(statistics.distinct_objects, 1)
-        self._seed_cdf = np.cumsum(statistics.degree.astype(np.float64))
+        self._seed_cdf = statistics.seed_cdf               # shared by all instantiators
 
     def _allowed(self, preds, big_left):
         """Predicates allowed between two variables while big_left rows of the quota are left."""
@@ -223,10 +227,27 @@ class Instantiator:
         u_subject = np.concatenate([np.ones(len(out_index), bool), np.zeros(len(in_index), bool)])
         return preds, ents, u_subject
 
+    def _neighbours(self, entity_w):
+        """Sorted distinct neighbours of entity_w (either direction); cached for high-degree entities."""
+        found = self._neighbour_cache.get(entity_w)
+        if found is not None:
+            return found
+        found = np.unique(np.concatenate([self.graph.out_edges(entity_w)[1], self.graph.in_edges(entity_w)[1]]))
+        if len(found) >= 1000:
+            if self._cache_ids + len(found) > self._cache_limit:
+                self._neighbour_cache.clear()
+                self._cache_ids = 0
+            self._neighbour_cache[entity_w] = found
+            self._cache_ids += len(found)
+        return found
+
     def _adjacent(self, entity_w, candidates):
         """Candidates adjacent to entity_w in either direction."""
-        return (np.isin(candidates, self.graph.out_edges(entity_w)[1])
-                | np.isin(candidates, self.graph.in_edges(entity_w)[1]))
+        neighbours = self._neighbours(entity_w)
+        if len(neighbours) == 0:
+            return np.zeros(len(candidates), dtype=bool)
+        position = np.minimum(np.searchsorted(neighbours, candidates), len(neighbours) - 1)
+        return neighbours[position] == candidates
 
     def _connections(self, entity_w, entity_v):
         """(predicate, w_is_subject) for every triple between entity_w and entity_v."""

@@ -146,6 +146,9 @@ class DataGraph:
     # Set for a dictionary-encoded dump (not dataclass fields: kept in vocabulary.npz).
     entity_terms = None            # Terms by entity id
     predicate_terms = None         # Terms by predicate_iris value
+    # Set by load_graph_dir (graph_build.py): literal flags, and (ptr, subjects, objects) grouped by predicate.
+    is_literal = None
+    pools = None
 
     @property
     def n_entities(self):
@@ -236,10 +239,33 @@ class DataGraph:
         return cls(**{name: data[name] for name in cls.__dataclass_fields__})
 
 
-def load_graph(ntriples_path, cache_dir):
-    """The graph of `ntriples_path`, built once and cached in cache_dir/graph.npz (and, for a
-    dictionary-encoded dump, its terms in cache_dir/vocabulary.npz)."""
+def load_graph_dir(directory):
+    """A graph built by graph_build.py, its arrays mapped read-only (np.memmap)."""
+    from src.random_query_generation.statistics_based_generation.graph_build import open_graph_dir
+    arrays, manifest = open_graph_dir(directory)
+    graph = DataGraph(**{name: arrays[name] for name in DataGraph.__dataclass_fields__})
+    graph.entity_terms = Terms(arrays["entity_data"], arrays["entity_offsets"])
+    graph.predicate_terms = Terms(arrays["predicate_data"], arrays["predicate_offsets"])
+    graph.is_literal = arrays["is_literal"]
+    graph.pools = arrays["pool_ptr"], arrays["pool_s"], arrays["pool_o"]
+    graph.manifest = manifest
+    return graph
+
+
+def load_graph(ntriples_path, cache_dir, streaming=None):
+    """The graph of `ntriples_path`, built once and cached in cache_dir. Caches: graph.npz (and, for a
+    dictionary-encoded dump, its terms in vocabulary.npz), loaded into memory; or graph/ (graph_build.py, the
+    streaming build of PIPELINE_SPEC 4.1), mapped. A new dictionary-encoded dump is built streaming unless
+    `streaming` is False; a numeric (anonymised YAGO) dump in memory unless it is True."""
     cache, vocabulary = Path(cache_dir) / "graph.npz", Path(cache_dir) / "vocabulary.npz"
+    directory = Path(cache_dir) / "graph"
+    if directory.exists() and not cache.exists():
+        return load_graph_dir(directory)
+    numeric = None if cache.exists() else is_numeric_dump(ntriples_path)
+    if not cache.exists() and (streaming or (streaming is None and not numeric)):
+        from src.random_query_generation.statistics_based_generation.graph_build import build_graph_dir
+        build_graph_dir(ntriples_path, directory, log=lambda m: print(m, flush=True))
+        return load_graph_dir(directory)
     if cache.exists():
         graph = DataGraph.load(cache)
         if vocabulary.exists():
@@ -250,7 +276,7 @@ def load_graph(ntriples_path, cache_dir):
     start = time.perf_counter()
     print(f"Parsing {ntriples_path} ...")
     os.makedirs(cache_dir, exist_ok=True)
-    if is_numeric_dump(ntriples_path):
+    if numeric:
         graph = DataGraph.from_arrays(*parse_ntriples(ntriples_path))
     else:
         (s, p, o), (entity_terms, predicate_terms) = encode_ntriples(ntriples_path)

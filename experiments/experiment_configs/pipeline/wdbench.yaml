@@ -1,0 +1,57 @@
+# WDBench (Wikidata truthy direct properties, 1,253,527,249 triples as QLever counts them), PIPELINE_SPEC stage 9.
+# Paths are relative to the repository on the host that runs prepare (not decided yet: the graph files are on
+# .214 / .224, vw-trainer has FICE until ~2026-12-17).
+dataset: wdbench
+root: data/pipeline/wdbench
+
+graph:
+  nt: data/qlever/qlever_wdbench/input/truthy_direct_properties.nt   # the dump the QLever index was built from
+  qlever_index: data/qlever/qlever_wdbench
+  cache: data/statistics_based_generation/wdbench   # the generator's streaming graph/ (on .224: ~/wdbench_build/data/wdbench_stream)
+  # WDBench QLever on 5 nodes, 15 instances each (ports 7013-7014 = big lane, 3500 MB): qlever_wdbench.env
+  endpoints: [http://10.2.32.214:7000, http://10.2.32.214:7001, http://10.2.32.214:7002, http://10.2.32.214:7003,
+              http://10.2.32.214:7004, http://10.2.32.214:7005, http://10.2.32.214:7006, http://10.2.32.214:7007,
+              http://10.2.32.214:7008, http://10.2.32.214:7009, http://10.2.32.214:7010, http://10.2.32.214:7011,
+              http://10.2.32.214:7012, http://10.2.32.214:7013, http://10.2.32.214:7014,
+              http://10.2.32.216:7000, http://10.2.32.216:7001, http://10.2.32.216:7002, http://10.2.32.216:7003,
+              http://10.2.32.216:7004, http://10.2.32.216:7005, http://10.2.32.216:7006, http://10.2.32.216:7007,
+              http://10.2.32.216:7008, http://10.2.32.216:7009, http://10.2.32.216:7010, http://10.2.32.216:7011,
+              http://10.2.32.216:7012, http://10.2.32.216:7013, http://10.2.32.216:7014,
+              http://10.2.32.225:7000, http://10.2.32.225:7001, http://10.2.32.225:7002, http://10.2.32.225:7003,
+              http://10.2.32.225:7004, http://10.2.32.225:7005, http://10.2.32.225:7006, http://10.2.32.225:7007,
+              http://10.2.32.225:7008, http://10.2.32.225:7009, http://10.2.32.225:7010, http://10.2.32.225:7011,
+              http://10.2.32.225:7012, http://10.2.32.225:7013, http://10.2.32.225:7014,
+              http://10.2.32.226:7000, http://10.2.32.226:7001, http://10.2.32.226:7002, http://10.2.32.226:7003,
+              http://10.2.32.226:7004, http://10.2.32.226:7005, http://10.2.32.226:7006, http://10.2.32.226:7007,
+              http://10.2.32.226:7008, http://10.2.32.226:7009, http://10.2.32.226:7010, http://10.2.32.226:7011,
+              http://10.2.32.226:7012, http://10.2.32.226:7013, http://10.2.32.226:7014,
+              http://10.2.32.227:7000, http://10.2.32.227:7001, http://10.2.32.227:7002, http://10.2.32.227:7003,
+              http://10.2.32.227:7004, http://10.2.32.227:7005, http://10.2.32.227:7006, http://10.2.32.227:7007,
+              http://10.2.32.227:7008, http://10.2.32.227:7009, http://10.2.32.227:7010, http://10.2.32.227:7011,
+              http://10.2.32.227:7012, http://10.2.32.227:7013, http://10.2.32.227:7014]
+
+generate:
+  kind: import                                     # generated on .224 2026-12-15/16 (full.sh, 8 shapes x ~20k)
+  source: data/generated_queries/statistics_based_wdbench_fast
+
+splits:                                            # as YAGO
+  heldout_templates: 0
+  val: 0.1
+  test: generated
+  seed: 0
+
+external_test:                                     # PIPELINE_SPEC section 9: 314 queries
+  - name: wdbench_multiple_bgps
+    source: external/wdbench/Queries/multiple_bgps.txt
+    min_patterns: 3
+    drop_variable_predicates: true
+    count_timeout_s: 300
+
+labels:
+  subquery_timeout_s: 15
+
+stats:                                             # P2860 (252M triples) needs > 3.5 GB for COUNT/SELECT DISTINCT
+  big_endpoint: http://10.2.32.214:7015            # docker qlever_big_stats on .214: -m 12000M, -s 600s, cores 0,16
+
+methods: [ours, gnce, fice, qlever]
+timeout_s: 60

@@ -149,7 +149,10 @@ class PairChecker:
 
 def predicate_pools(graph):
     """(ptr, subjects, objects): every triple grouped by predicate (subjects / objects as int32), what
-    HardZeroMaker samples from, built one predicate at a time (no argsort of all triples)."""
+    HardZeroMaker samples from, built one predicate at a time (no argsort of all triples); a graph from
+    graph_build.py has them already (mapped)."""
+    if getattr(graph, "pools", None) is not None:
+        return graph.pools
     P = graph.n_predicates
     ptr = np.zeros(P + 1, dtype=np.int64)
     np.cumsum(np.bincount(graph.out_p, minlength=P), out=ptr[1:])
