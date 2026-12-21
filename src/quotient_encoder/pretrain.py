@@ -26,11 +26,16 @@ import numpy as np
 import torch
 import yaml
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from torch_geometric.loader import DataLoader
+from torch.utils.data import DataLoader
+from torch_geometric.data import Batch
 
 from src.datastructures.query_cardinality_dataset import QueryCardinalityDataset
 from src.datastructures.subquery_training import (EXACT, EpochSampler, LEFT, SUBQUERY_FIELDS, censored_l1,
                                                   subquery_metrics)
+from src.local_encoder.entities import LocalGraphCollate
+from src.local_encoder.graph import open_graph
+from src.local_encoder.hub_rows import R_MAX, hub_rows
+from src.local_encoder.model import LocalHubEncoder
 from src.models.model_instantiator import ModelFactory
 from src.quotient_encoder.data import QuotientExamples
 from src.quotient_encoder.joint_model import JointQuotientEstimator
@@ -52,12 +57,17 @@ def cardinality(outputs):
 
 def build_model(cfg, device):
     enc_cfg, joint_cfg = cfg["encoder"], cfg["joint"]
-    encoder = QuotientFactorEncoder(cfg["index"]["directory"], hidden=enc_cfg["hidden"], layers=enc_cfg["layers"],
-                                    super_feature_moments=enc_cfg["super_feature_moments"],
-                                    checkpoint=enc_cfg.get("checkpoint", False),
-                                    moment_transform=enc_cfg.get("moment_transform", "none"),
-                                    heavy_s1=enc_cfg.get("heavy_s1", 256.0),
-                                    hub_degree=enc_cfg.get("hub_degree", 1024.0))
+    shared = dict(hidden=enc_cfg["hidden"], layers=enc_cfg["layers"], checkpoint=enc_cfg.get("checkpoint", False),
+                  super_feature_moments=enc_cfg["super_feature_moments"])
+    if "local" in enc_cfg:
+        if enc_cfg.get("moment_transform", "none") != "none":
+            raise ValueError("moment_transform applies to the incidence rows, which the local encoder does not read")
+        encoder = LocalHubEncoder(cfg["index"]["directory"], **shared)
+    else:
+        encoder = QuotientFactorEncoder(cfg["index"]["directory"], **shared,
+                                        moment_transform=enc_cfg.get("moment_transform", "none"),
+                                        heavy_s1=enc_cfg.get("heavy_s1", 256.0),
+                                        hub_degree=enc_cfg.get("hub_degree", 1024.0))
     decoder = ModelFactory(cfg["model_config"]).load_gine_conv()
     model = JointQuotientEstimator(encoder, decoder, mode=joint_cfg["mode"], embed_slice=joint_cfg["embed_slice"],
                                    use_pair_stats=joint_cfg["use_pair_stats"], use_qc_edge=joint_cfg["use_qc_edge"],
@@ -66,10 +76,24 @@ def build_model(cfg, device):
                                    overlap_graph=joint_cfg.get("overlap_graph"),
                                    hub_threshold=joint_cfg.get("hub_threshold", 1024))
     model.to(device)
-    if not enc_cfg.get("incidence_on_gpu", True):            # keep the 1 GB incidence CSR in host memory
+    if "local" not in enc_cfg and not enc_cfg.get("incidence_on_gpu", True):            # keep the 1 GB incidence CSR in host memory
         for name in ("inc_ptr", "inc_feat", "inc_super", "inc_moments"):
             encoder._buffers[name] = encoder._buffers[name].cpu()
     return model
+
+
+def build_collates(cfg, encoder):
+    """(training, validation) collate functions; with encoder.local they also extract the local graphs."""
+    local = cfg["encoder"].get("local")
+    if local is None:
+        return Batch.from_data_list, Batch.from_data_list
+    g, block, r_max = open_graph(local["graph"]), encoder.entity_super.cpu().numpy(), local.get("r_max", R_MAX)
+    if g.n_entities != encoder.n_entities:
+        raise ValueError(f"{local['graph']} and the quotient index have different entities")
+    low, high = local["D_train"]
+    hubs = hub_rows(g, min(low, local["D_eval"]), block, r_max)
+    train = LocalGraphCollate(g, block, hubs, (low, high), local.get("n_max"), local.get("max_subjects"), r_max)
+    return train, LocalGraphCollate(g, block, hubs, (local["D_eval"],) * 2, r_max=r_max)
 
 
 @torch.no_grad()
@@ -149,13 +173,16 @@ def main():
         val_dataset = val_dataset[:max(args.max_train // 5, 50)]
     ids = dict(predicate_iris=model.encoder.predicate_iris, n_entities=model.encoder.n_entities)
     examples = QuotientExamples(train_dataset, data["subquery_labels_train"], censored=True, **ids)
+    collate_train, collate_val = build_collates(cfg, model.encoder)
     # one example set over the validation split: full queries first, then the sub-queries (the same
     # 20k-sub-query sample as E8f, which drew it from the sub-queries alone with the same seed)
     val_examples = QuotientExamples(val_dataset, data["subquery_labels_val"], include_full=True, censored=True, **ids)
     n_full = val_examples.n_full
     keep = np.random.default_rng(0).permutation(val_examples.n_sub)[:tr["subquery_val_examples"]] + n_full
-    full_val = DataLoader(torch.utils.data.Subset(val_examples, list(range(n_full))), batch_size=256)
-    sub_val = DataLoader(torch.utils.data.Subset(val_examples, keep.tolist()), batch_size=512)
+    full_val = DataLoader(torch.utils.data.Subset(val_examples, list(range(n_full))), batch_size=256,
+                          collate_fn=collate_val)
+    sub_val = DataLoader(torch.utils.data.Subset(val_examples, keep.tolist()), batch_size=512,
+                         collate_fn=collate_val)
     print(f"[qf] train {examples.n_full:,} full + {examples.n_sub:,} sub-queries "
           f"({tr['subquery_fraction']:.0%} per epoch); val {n_full:,} full + {len(keep):,} sub-queries "
           f"({time.perf_counter() - start:.0f}s)", flush=True)
@@ -188,7 +215,7 @@ def main():
 
     loader = DataLoader(examples, batch_size=tr["batch_size"],
                         sampler=EpochSampler(examples, tr["subquery_fraction"], seed=seed + start_epoch),
-                        num_workers=tr["num_workers"], persistent_workers=tr["num_workers"] > 0)
+                        collate_fn=collate_train, num_workers=tr["num_workers"], persistent_workers=tr["num_workers"] > 0)
     params = list(model.parameters())
     for epoch in range(start_epoch, tr["n_epoch"]):
         t0 = time.perf_counter()

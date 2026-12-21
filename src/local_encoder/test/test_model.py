@@ -28,10 +28,10 @@ def _encoder(g, hashed_id_dim=0):
     return LocalEncoder(g.n_features, HIDDEN, hashed_id_dim)
 
 
-def _encode(encoder, setup, centres, hash_seed=0, n_max=None, r_max=4096, stored_D=D):
+def _encode(encoder, setup, centres, hash_seed=0, n_max=None, r_max=4096, stored_D=D, hub_entities=()):
     g, block, H_S, H_R = setup
     batch = extract_local_graphs(g, centres, D, n_max)
-    x = local_inputs(g, batch, block, hub_rows(g, stored_D, block, r_max), r_max)
+    x = local_inputs(g, batch, block, hub_rows(g, stored_D, block, r_max), r_max, hub_entities)
     return encoder(x, H_S, H_R, hash_seed)
 
 
@@ -148,8 +148,8 @@ def test_truncated_graphs_and_gradients(setup):
     centres = centres_of(g, D)
     assert (extract_local_graphs(g, centres, D, 6).node_role == COLLAPSED).any()
     encoder = _encoder(g, 8)
-    z = _encode(encoder, setup, centres, n_max=6, r_max=2)
-    assert z.shape == (len(centres), HIDDEN) and z.isfinite().all()
+    z = _encode(encoder, setup, centres, n_max=6, r_max=2, hub_entities=[0])
+    assert z.shape == (len(centres) + 1, HIDDEN) and z.isfinite().all()
     (z * torch.randn_like(z)).sum().backward()
     for name, parameter in encoder.named_parameters():
         assert parameter.grad is not None and parameter.grad.abs().sum() > 0, name

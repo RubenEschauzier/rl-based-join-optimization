@@ -124,10 +124,10 @@ class JointQuotientEstimator(nn.Module):
         ids = batch.node_entity_id
         valid = ids >= 0
         uniq, inverse = torch.unique(ids[valid], return_inverse=True)
-        rows = self.encoder._rows(uniq) if (tables is None or self.use_qc_edge) else None
+        rows = self.encoder.batch_rows(batch, uniq) if (tables is None or self.use_qc_edge) else None
         if tables is None:
             H_S, H_R = self.encoder.encode_quotient()
-            H_V = self.encoder.encode_entities(uniq, H_S, H_R, rows)
+            H_V = self.encoder.encode_batch(batch, uniq, H_S, H_R, rows)
         else:
             H_R = tables["H_R"].to(dev)
             H_V = tables["H_V"][uniq.to(tables["H_V"].device)].to(dev).float()

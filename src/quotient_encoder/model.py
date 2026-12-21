@@ -65,12 +65,15 @@ class ScatterMax(torch.autograd.Function):
         return grad[:-1], None, None
 
 
+def log_sum(src, index, n):
+    """Sign-log scaled sum of the rows of src per index."""
+    s = src.new_zeros(n, src.shape[1]).index_add_(0, index, src)
+    return torch.sign(s) * torch.log1p(s.abs())
+
+
 def sum_max(src, index, n):
     """[sign-log sum, max] of the rows of src per index; zeros where nothing arrives."""
-    d = src.shape[1]
-    s = src.new_zeros(n, d).index_add_(0, index, src)
-    s = torch.sign(s) * torch.log1p(s.abs())
-    return torch.cat([s, ScatterMax.apply(src, index, n)], 1)
+    return torch.cat([log_sum(src, index, n), ScatterMax.apply(src, index, n)], 1)
 
 
 def gather_rows(ptr, entity_ids):
@@ -195,20 +198,22 @@ def transform_moments(ptr, feat, moments, mode, heavy_s1=256.0, hub_degree=1024.
                  "rows_changed": float(1 - exact_row.mean())}
 
 
-class QuotientFactorEncoder(nn.Module):
-    """The index (build.py output) as buffers plus Stage A and Stage B. moment_transform changes the
-    incidence moments at load time (transform_moments); qc_moments reads the same rows, so it sees them too."""
+def as_long(a):
+    return torch.as_tensor(np.asarray(a, dtype=np.int64))
 
-    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False,
-                 moment_transform="none", heavy_s1=256.0, hub_degree=1024.0):
+
+class QuotientEncoder(nn.Module):
+    """The quotient graph (build.py output) as buffers, Stage A, and the exact moments of (entity, feature)
+    requests. Subclasses encode the entities: batch_rows gives the moment rows (owner, feature, supernode, moments)
+    of a batch's distinct entities, encode_batch their H_V."""
+
+    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False):
         super().__init__()
-        directory = Path(index_directory)
-        q = np.load(directory / "quotient_graph.npz")
+        q = np.load(Path(index_directory) / "quotient_graph.npz")
         self.n_entities, self.n_predicates = int(q["n_entities"]), int(q["n_predicates"])
         self.n_features = 2 * self.n_predicates
         self.hidden = hidden
         self.predicate_iris = q["predicate_iris"]
-        as_long = lambda a: torch.as_tensor(np.asarray(a, dtype=np.int64))
         self._graph_keys = []
         for name, value in [("super_x", torch.as_tensor(q["super_x"])), ("pred_x", torch.as_tensor(q["pred_x"])),
                             ("triple_x", torch.as_tensor(q["triple_x"])), ("t_s", as_long(q["t_s"])),
@@ -220,36 +225,16 @@ class QuotientFactorEncoder(nn.Module):
                             ("entity_super", as_long(q["entity_super"]))]:
             self.register_buffer(name, value, persistent=False)
             self._graph_keys.append(name)
-        inc = np.load(directory / "entity_incidence.npz")
-        inc_ptr, inc_feat = inc["ptr"], inc["feat"]
-        inc_moments, stats = transform_moments(inc_ptr, inc_feat, inc["moments"], moment_transform,
-                                               heavy_s1, hub_degree)
-        self.moment_stats = stats
-        if stats:
-            print(f"[qf] moment_transform {moment_transform}: "
-                  + ", ".join(f"{k} {v:.4g}" for k, v in stats.items()), flush=True)
-        for name, value in [("inc_ptr", as_long(inc_ptr)), ("inc_feat", torch.as_tensor(inc_feat)),
-                            ("inc_super", torch.as_tensor(inc["super_id"])),
-                            ("inc_moments", torch.as_tensor(inc_moments))]:
-            self.register_buffer(name, value, persistent=False)
         self.gnn = QuotientFactorGNN(self.n_features, hidden, layers, super_feature_moments, checkpoint)
-        self.read_in = EntityReadIn(hidden)
 
     def encode_quotient(self):
         return self.gnn({k: getattr(self, k) for k in self._graph_keys})
 
-    def _rows(self, entity_ids):
-        """Incidence rows of entity_ids (a tensor on any device), on the encoder's device."""
-        dev = self.super_x.device
-        ids = entity_ids.to(self.inc_ptr.device)
-        rows, owner = gather_rows(self.inc_ptr, ids)
-        return (owner.to(dev), self.inc_feat[rows].long().to(dev), self.inc_super[rows].long().to(dev),
-                self.inc_moments[rows].float().to(dev))
+    def batch_rows(self, batch, entity_ids):
+        raise NotImplementedError
 
-    def encode_entities(self, entity_ids, H_S, H_R, rows=None):
-        owner, feat, super_id, moments = rows if rows is not None else self._rows(entity_ids)
-        own_super = self.entity_super[entity_ids.to(self.entity_super.device)].to(H_S.device)
-        return self.read_in(len(entity_ids), owner, feat, super_id, moments, own_super, H_S, H_R, self.n_predicates)
+    def encode_batch(self, batch, entity_ids, H_S, H_R, rows):
+        raise NotImplementedError
 
     def qc_moments(self, rows, request_local, request_feature):
         """log1p moments of the rows of entity request_local (index into the encoded entities) on feature
@@ -268,6 +253,47 @@ class QuotientFactorEncoder(nn.Module):
         pos = torch.searchsorted(keys, want).clamp(max=len(keys) - 1)
         hit = keys[pos] == want
         return torch.where(hit[:, None], agg[pos], torch.zeros_like(agg[pos]))
+
+
+class QuotientFactorEncoder(QuotientEncoder):
+    """Entities read in from their incidence rows (Stage B). moment_transform changes the incidence moments at
+    load time (transform_moments); qc_moments reads the same rows, so it sees them too."""
+
+    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False,
+                 moment_transform="none", heavy_s1=256.0, hub_degree=1024.0):
+        super().__init__(index_directory, hidden, layers, super_feature_moments, checkpoint)
+        inc = np.load(Path(index_directory) / "entity_incidence.npz")
+        inc_ptr, inc_feat = inc["ptr"], inc["feat"]
+        inc_moments, stats = transform_moments(inc_ptr, inc_feat, inc["moments"], moment_transform,
+                                               heavy_s1, hub_degree)
+        self.moment_stats = stats
+        if stats:
+            print(f"[qf] moment_transform {moment_transform}: "
+                  + ", ".join(f"{k} {v:.4g}" for k, v in stats.items()), flush=True)
+        for name, value in [("inc_ptr", as_long(inc_ptr)), ("inc_feat", torch.as_tensor(inc_feat)),
+                            ("inc_super", torch.as_tensor(inc["super_id"])),
+                            ("inc_moments", torch.as_tensor(inc_moments))]:
+            self.register_buffer(name, value, persistent=False)
+        self.read_in = EntityReadIn(hidden)
+
+    def batch_rows(self, batch, entity_ids):
+        return self._rows(entity_ids)
+
+    def encode_batch(self, batch, entity_ids, H_S, H_R, rows):
+        return self.encode_entities(entity_ids, H_S, H_R, rows)
+
+    def _rows(self, entity_ids):
+        """Incidence rows of entity_ids (a tensor on any device), on the encoder's device."""
+        dev = self.super_x.device
+        ids = entity_ids.to(self.inc_ptr.device)
+        rows, owner = gather_rows(self.inc_ptr, ids)
+        return (owner.to(dev), self.inc_feat[rows].long().to(dev), self.inc_super[rows].long().to(dev),
+                self.inc_moments[rows].float().to(dev))
+
+    def encode_entities(self, entity_ids, H_S, H_R, rows=None):
+        owner, feat, super_id, moments = rows if rows is not None else self._rows(entity_ids)
+        own_super = self.entity_super[entity_ids.to(self.entity_super.device)].to(H_S.device)
+        return self.read_in(len(entity_ids), owner, feat, super_id, moments, own_super, H_S, H_R, self.n_predicates)
 
     @torch.no_grad()
     def materialize(self, out_directory, chunk_size=100_000, dtype=np.float16):

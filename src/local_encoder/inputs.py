@@ -11,8 +11,16 @@ from src.local_encoder.hub_rows import R_MAX, BlockRows, block_rows
 from src.local_encoder.local_graph import CENTRE, COLLAPSED, HUB, LIGHT, LocalGraphBatch
 
 
+class TensorFields:
+    """Device transfer for dataclasses of tensors, nested ones included."""
+
+    def to(self, device, non_blocking=False):
+        return type(self)(**{f.name: getattr(self, f.name).to(device, non_blocking=non_blocking)
+                             for f in fields(self)})
+
+
 @dataclass
-class LocalInputs:
+class LocalInputs(TensorFields):
     """Layer 1 updates the X expanded nodes. Layer 2 updates the B centres from a table of X + Q states: the layer-1
     states, then the summaries of the Q distinct unexpanded neighbours. Degrees and moments are log1p."""
     node_id: torch.Tensor         # [N]
@@ -36,16 +44,23 @@ class LocalInputs:
     row_feat: torch.Tensor        # [H]
     row_block: torch.Tensor       # [H]
     row_mom: torch.Tensor         # [H, 6]
-
-    def to(self, device, non_blocking=False):
-        return LocalInputs(**{f.name: getattr(self, f.name).to(device, non_blocking=non_blocking)
-                              for f in fields(self)})
+    hub: torch.Tensor             # [K] summary index of the hubs to encode themselves
 
 
-def local_inputs(g: GraphView, batch: LocalGraphBatch, block, hubs: BlockRows, r_max=R_MAX):
-    """block: quotient block per entity; hubs: hub_rows at a threshold of at most batch.D."""
+def index(a):
+    return torch.as_tensor(np.asarray(a, dtype=np.int64))
+
+
+def log1p(a):
+    return torch.as_tensor(np.log1p(a, dtype=np.float64).astype(np.float32))
+
+
+def local_inputs(g: GraphView, batch: LocalGraphBatch, block, hubs: BlockRows, r_max=R_MAX, hub_entities=()):
+    """block: quotient block per entity; hubs: hub_rows at a threshold of at most batch.D; hub_entities: hubs to
+    encode besides the centres."""
+    hub_entities = np.asarray(hub_entities, dtype=np.int64)
     role, ids = batch.node_role, batch.node_id
-    hub_ids, collapsed_ids = np.unique(ids[role == HUB]), np.unique(ids[role == COLLAPSED])
+    hub_ids, collapsed_ids = np.union1d(ids[role == HUB], hub_entities), np.unique(ids[role == COLLAPSED])
     hub_part = hubs.select(hub_ids)
     collapsed_part = block_rows(g, collapsed_ids, block, r_max).select(collapsed_ids)
     row_to = np.concatenate([hub_part[0], len(hub_ids) + collapsed_part[0]])
@@ -58,12 +73,6 @@ def local_inputs(g: GraphView, batch: LocalGraphBatch, block, hubs: BlockRows, r
     state[role == COLLAPSED] = len(expanded) + len(hub_ids) + np.searchsorted(collapsed_ids, ids[role == COLLAPSED])
     centre_edge = np.flatnonzero(role[batch.edge_src] == CENTRE)
 
-    def index(a):
-        return torch.as_tensor(np.asarray(a, dtype=np.int64))
-
-    def log1p(a):
-        return torch.as_tensor(np.log1p(a, dtype=np.float64).astype(np.float32))
-
     return LocalInputs(
         node_id=index(ids), node_block=index(block[ids]), node_deg=log1p(batch.node_deg),
         node_is_hub=torch.as_tensor(batch.node_deg > batch.D), expanded=index(expanded),
@@ -74,4 +83,5 @@ def local_inputs(g: GraphView, batch: LocalGraphBatch, block, hubs: BlockRows, r
         centre_edge_to=index(batch.node_graph[batch.edge_src[centre_edge]]),
         centre_edge_from=index(state[batch.edge_dst[centre_edge]]),
         summary_block=index(block[np.concatenate([hub_ids, collapsed_ids])]),
-        row_to=index(row_to), row_feat=index(row_feat), row_block=index(row_block), row_mom=log1p(row_mom))
+        row_to=index(row_to), row_feat=index(row_feat), row_block=index(row_block), row_mom=log1p(row_mom),
+        hub=index(np.searchsorted(hub_ids, hub_entities)))

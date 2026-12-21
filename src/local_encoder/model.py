@@ -1,4 +1,4 @@
-"""Local GNN and hub summariser (paper/LOCAL_HUB_ENCODER_SPEC.md, sections 3-4).
+"""Local GNN, hub summariser and entity heads (paper/LOCAL_HUB_ENCODER_SPEC.md, sections 3-5).
 
 No input marks the centre or the distance to it, so a centre's output on its local graph equals the output of the
 same two layers on the whole graph with the hubs' layer-1 states fixed to their summaries.
@@ -9,8 +9,10 @@ import torch
 from torch import nn
 
 from src.local_encoder.hub_rows import OTHER
+from src.local_encoder.entities import EntityInputs
 from src.local_encoder.inputs import LocalInputs
-from src.quotient_encoder.model import EntityReadIn, _block, _mlp, sum_max
+from src.quotient_encoder.model import (EntityReadIn, QuotientEncoder, ScatterMax, _block, _mlp, log_sum,
+                                        sum_max)
 
 MOMENTS = 6
 
@@ -55,7 +57,8 @@ class RelationalLayer(nn.Module):
 
 
 class LocalEncoder(nn.Module):
-    """z(e) of every centre, from its local graph and the quotient embeddings H_S (blocks) and H_R (predicates)."""
+    """z(e) of the centres, from their local graphs and the quotient embeddings H_S (blocks) and H_R (predicates),
+    followed by z(h) of the hubs x.hub, a linear head on their summaries."""
 
     def __init__(self, n_features, hidden=128, hashed_id_dim=0):
         super().__init__()
@@ -64,6 +67,7 @@ class LocalEncoder(nn.Module):
         self.node_in = _block(hidden + 1 + hashed_id_dim, hidden)
         self.layer1 = RelationalLayer(hidden, n_features)
         self.layer2 = RelationalLayer(hidden)
+        self.hub_head = nn.Linear(hidden, hidden)
 
     def node_states(self, node_id, block, deg, is_hub, H_S, hash_seed=0):
         x = [H_S.index_select(0, block), deg[:, None]]
@@ -77,8 +81,48 @@ class LocalEncoder(nn.Module):
                          x.edge_x, H_R, (x.mom_to, x.mom_feat, x.mom))
         summaries = self.summariser(x.summary_block, x.row_to, x.row_feat, x.row_block, x.row_mom, H_S, H_R)
         states = torch.cat([h1, summaries])
-        return self.layer2(h1.index_select(0, x.centre), states.index_select(0, x.centre_edge_from), x.centre_edge_to,
-                           x.edge_feat[x.centre_edge], x.edge_x[x.centre_edge], H_R)
+        z = self.layer2(h1.index_select(0, x.centre), states.index_select(0, x.centre_edge_from), x.centre_edge_to,
+                        x.edge_feat[x.centre_edge], x.edge_x[x.centre_edge], H_R)
+        return torch.cat([z, self.hub_head(summaries.index_select(0, x.hub))])
+
+
+class LiteralHead(nn.Module):
+    """z(l) of a literal, pooled over its subjects' [z(s), H_R[p]]. Weights rescale the sum of sampled subjects."""
+
+    def __init__(self, hidden):
+        super().__init__()
+        self.message = _mlp(2 * hidden, hidden)
+        self.out = nn.Sequential(nn.Linear(2 * hidden, hidden), nn.LayerNorm(hidden))
+
+    def forward(self, n_literals, to, z_subject, relation, weight):
+        m = self.message(torch.cat([z_subject, relation], 1))
+        return self.out(torch.cat([log_sum(m * weight[:, None], to, n_literals),
+                                   ScatterMax.apply(m, to, n_literals)], 1))
+
+
+class LocalHubEncoder(QuotientEncoder):
+    """Quotient GNN + local graphs. Batches need entity_inputs (entities.LocalGraphCollate)."""
+
+    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False):
+        super().__init__(index_directory, hidden, layers, super_feature_moments, checkpoint)
+        self.local = LocalEncoder(self.n_features, hidden)
+        self.literal_head = LiteralHead(hidden)
+
+    def batch_rows(self, batch, entity_ids):
+        x = batch.entity_inputs
+        if not torch.equal(x.entity, entity_ids):
+            raise ValueError("entity_inputs were built for other entities than the batch's constants")
+        return x.moment_to, x.moment_feat, None, x.moment
+
+    def encode_batch(self, batch, entity_ids, H_S, H_R, rows):
+        return self.encode_inputs(batch.entity_inputs, H_S, H_R)
+
+    def encode_inputs(self, x: EntityInputs, H_S, H_R):
+        z = self.local(x.local, H_S, H_R)
+        n_literals = int((x.state >= len(z)).sum())
+        literals = self.literal_head(n_literals, x.subject_to, z.index_select(0, x.subject),
+                                     H_R.index_select(0, x.subject_pred), x.subject_weight)
+        return torch.cat([z, literals]).index_select(0, x.state)
 
 
 def hashed_ids(ids, k, seed):
