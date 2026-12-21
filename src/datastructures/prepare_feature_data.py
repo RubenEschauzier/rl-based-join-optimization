@@ -1,4 +1,6 @@
 import base64
+import codecs
+import csv
 import pickle
 from datasketch import HyperLogLog
 import json
@@ -126,10 +128,71 @@ def extract_multiplicities(
     return multiplicities
 
 
-def calculate_hll_sketches(queries, endpoint_url, p=12):
+def _csv_lines(response):
+    """The response body as lines that keep their '\\n' (as a file opened with newline='' gives them), so csv.reader
+    sees quoted newlines. iter_content undoes the chunked transfer and raises if the connection breaks early."""
+    decoder, rest = codecs.getincrementaldecoder('utf-8')(), ''
+    for chunk in response.iter_content(chunk_size=1 << 20):
+        parts = (rest + decoder.decode(chunk)).split('\n')
+        rest = parts.pop()
+        for part in parts:
+            yield part + '\n'
+    rest += decoder.decode(b'', final=True)
+    if rest:
+        yield rest
+
+
+# A whole-predicate export can outlast QLever's default timeout (-s): WDBench P31's 90M subjects stream for ~17 min.
+# QLever then ends the CSV early under HTTP 200 (caught by the COUNT(DISTINCT) check). A longer timeout needs the
+# instance's access token, read from the environment and sent as a header.
+LONG_TIMEOUT_S = 3600
+
+
+def _long_request():
+    """(params, headers) for a request that may run up to LONG_TIMEOUT_S, if QLEVER_ACCESS_TOKEN is set."""
+    token = os.environ.get("QLEVER_ACCESS_TOKEN")
+    if not token:
+        return {}, {}
+    return {'timeout': f"{LONG_TIMEOUT_S}s"}, {'Authorization': f"Bearer {token}"}
+
+
+def _stream_distinct(endpoint_url, query, hll):
+    """Adds each value of the query's one column to hll, read row by row from QLever's SPARQL CSV, and returns the
+    number of rows (None for a failed query, which adds nothing, as with the JSON reply before). The value is the
+    JSON result's 'value' (the IRI without <>, a literal's lexical form, a blank node's label): CSV writes the same
+    strings, except a blank node as _:label. A literal whose text starts with "_:" is read as that blank node's
+    label (one register at most)."""
+    params, headers = _long_request()
+    with requests.get(endpoint_url, params={'query': query, **params}, headers={'Accept': 'text/csv', **headers},
+                      stream=True) as response:
+        if response.status_code != 200:
+            return None
+        rows = csv.reader(_csv_lines(response))
+        next(rows, None)                                    # header
+        n = 0
+        for row in rows:
+            value = row[0]
+            if value.startswith('_:'):
+                value = value[2:]
+            hll.update(value.encode('utf-8'))
+            n += 1
+        return n
+
+
+def _count_distinct(endpoint_url, var, predicate):
+    params, headers = _long_request()
+    response = requests.get(endpoint_url, params={'query': f"SELECT (COUNT(DISTINCT ?{var}) AS ?n) WHERE "
+                                                           f"{{ ?s {predicate} ?o }}", **params},
+                            headers={'Accept': 'text/csv', **headers})
+    response.raise_for_status()
+    return int(response.text.splitlines()[1])
+
+
+def calculate_hll_sketches(queries, endpoint_url, p=12, on_sketch=None):
     """
     Calculates HyperLogLog sketches for the domain (subjects) and
     range (objects) of each unique predicate in the query workload.
+    on_sketch(predicate, sketch), if given, is called as each sketch is done (to checkpoint).
 
     p=12 yields an accuracy error of ~1.6%.
     """
@@ -151,31 +214,14 @@ def calculate_hll_sketches(queries, endpoint_url, p=12):
         domain_hll = HyperLogLog(p=p)
         range_hll = HyperLogLog(p=p)
 
-        # Query all subjects for this predicate (Domain)
-        query_domain = f"SELECT DISTINCT ?s WHERE {{ ?s {predicate} ?o }}"
-        res_domain = requests.get(
-            endpoint_url,
-            params={'query': query_domain},
-            headers={'Accept': 'application/sparql-results+json'}
-        )
-        if res_domain.status_code == 200:
-            bindings = res_domain.json().get('results', {}).get('bindings', [])
-            for row in bindings:
-                entity = row['s']['value']
-                domain_hll.update(entity.encode('utf-8'))
-
-        # Query all objects for this predicate (Range)
-        query_range = f"SELECT DISTINCT ?o WHERE {{ ?s {predicate} ?o }}"
-        res_range = requests.get(
-            endpoint_url,
-            params={'query': query_range},
-            headers={'Accept': 'application/sparql-results+json'}
-        )
-        if res_range.status_code == 200:
-            bindings = res_range.json().get('results', {}).get('bindings', [])
-            for row in bindings:
-                entity = row['o']['value']
-                range_hll.update(entity.encode('utf-8'))
+        # All subjects (domain) and objects (range) of the predicate, streamed: a big predicate's DISTINCT list
+        # (WDBench P2860: 252M triples) does not fit in memory as one JSON document.
+        # A stream that ended early must not give a sketch of part of the values: the rows are checked against
+        # COUNT(DISTINCT).
+        for var, hll in (("s", domain_hll), ("o", range_hll)):
+            n = _stream_distinct(endpoint_url, f"SELECT DISTINCT ?{var} WHERE {{ ?s {predicate} ?o }}", hll)
+            if n is not None and n != (expected := _count_distinct(endpoint_url, var, predicate)):
+                raise RuntimeError(f"HLL of {predicate} ?{var}: streamed {n:,} values, COUNT(DISTINCT) is {expected:,}")
 
         # Serialize HLL objects to base64 strings for JSON storage
         domain_b64 = base64.b64encode(pickle.dumps(domain_hll)).decode('utf-8')
@@ -185,5 +231,7 @@ def calculate_hll_sketches(queries, endpoint_url, p=12):
             "domain": domain_b64,
             "range": range_b64
         }
+        if on_sketch is not None:
+            on_sketch(predicate, hll_store[predicate])
 
     return hll_store

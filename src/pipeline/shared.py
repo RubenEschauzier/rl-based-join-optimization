@@ -75,8 +75,10 @@ def stats_query_dirs(cfg):
 
 
 def run_stats(ctx):
+    big = ctx.cfg["stats"]["big_endpoint"]
     ctx.run_cmd([sys.executable, "-m", "src.pipeline.shared", "stats", "--out", ctx.path("stats"),
                  "--endpoints", ",".join(endpoints(ctx.cfg)), "--timeout", ctx.cfg["timeout_s"],
+                 *(["--big-endpoint", str(big).rstrip("/")] if big else []),
                  "--queries", *stats_query_dirs(ctx.cfg)])
 
 
@@ -96,7 +98,7 @@ def stats_main(args):
         print(f"[stats] {len(part):,} queries in {directory}", flush=True)
         queries += part
     options = argparse.Namespace(reuse_stats=[], timeout=args.timeout, verify_reused=0, seed=0)
-    statistics(queries, Path(args.out), options, [e for e in args.endpoints.split(",") if e])
+    statistics(queries, Path(args.out), options, [e for e in args.endpoints.split(",") if e], args.big_endpoint)
 
 
 # labels ----------------------------------------------------------------------------------------------------------
@@ -140,6 +142,7 @@ def main(argv=None):
     s.add_argument("--out", required=True)
     s.add_argument("--endpoints", required=True)
     s.add_argument("--timeout", type=float, default=60)
+    s.add_argument("--big-endpoint", default=None, help="for multiplicities and HLL sketches; default the first endpoint")
     s.add_argument("--queries", nargs="+", required=True, help="directories whose top-level files are query lists")
     args = p.parse_args(argv)
     stats_main(args)

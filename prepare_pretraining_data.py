@@ -34,6 +34,7 @@ import random
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import rdflib
@@ -182,12 +183,26 @@ def hll_statistic(predicates, stats_dir, reuse_dirs, endpoint, occurrences, veri
     name, path = "hll_sketches.json", stats_dir / "hll_sketches.json"
     values, reused = _take_over(name, predicates, path, reuse_dirs)
 
-    def compute(missing):
-        sketches = calculate_hll_sketches([{"triple_patterns": [f"?s {p} ?o ."]} for p in missing], endpoint)
-        for p, sketch in sketches.items():        # an empty sketch means a failed DISTINCT query
-            if _decode(sketch["domain"]).count() == 0 or _decode(sketch["range"]).count() == 0:
-                raise SystemExit(f"[stats] {name}: empty sketch for {p} (failed query?)")
-        return sketches
+    def check(p, sketch):
+        # an empty sketch means a failed DISTINCT query, unless the predicate has no triples (WDBench's benchmark
+        # queries use a few properties that are not in the truthy dump, e.g. P2439)
+        if occurrences.get(p, 0) > 0 and (_decode(sketch["domain"]).count() == 0 or
+                                          _decode(sketch["range"]).count() == 0):
+            raise SystemExit(f"[stats] {name}: empty sketch for {p} (failed query?)")
+
+    def compute(missing, checkpoint=False):
+        saved = {"at": time.time()}
+
+        def on_sketch(p, sketch):
+            check(p, sketch)
+            if checkpoint:                          # a rerun resumes from the sketches saved so far
+                values[p] = sketch
+                if time.time() - saved["at"] > 60:
+                    _save(path, values)
+                    saved["at"] = time.time()
+
+        return calculate_hll_sketches([{"triple_patterns": [f"?s {p} ?o ."]} for p in missing], endpoint,
+                                      on_sketch=on_sketch)
 
     if reused:
         # recompute the smallest predicates (cheap) and require identical registers
@@ -202,13 +217,13 @@ def hll_statistic(predicates, stats_dir, reuse_dirs, endpoint, occurrences, veri
         values.update(reused)
     missing = [p for p in predicates if p not in values]
     if missing:
-        values.update(compute(missing))
+        values.update(compute(missing, checkpoint=True))
     print(f"[stats] {name}: {len(predicates)} predicates ({len(missing)} computed)")
     _save(path, values)
     return values
 
 
-def statistics(queries, stats_dir, args, endpoints):
+def statistics(queries, stats_dir, args, endpoints, big_endpoint=None):
     stats_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(args.seed)
     terms = sorted({t.n3() for q in queries for tp in q["rdflib_patterns"] for t in tp
@@ -221,8 +236,10 @@ def statistics(queries, stats_dir, args, endpoints):
                                   endpoints, args.timeout, args.verify_reused, rng)
     count_statistic("tp_cardinalities.json", patterns, pattern_count_query, stats_dir, args.reuse_stats,
                     endpoints, args.timeout, args.verify_reused, rng)
-    multiplicity_statistic(predicates, stats_dir, args.reuse_stats, endpoints[0], 5, rng)
-    hll_statistic(predicates, stats_dir, args.reuse_stats, endpoints[0], occurrences, 2)
+    # whole-predicate COUNT/SELECT DISTINCT: one endpoint with enough memory (WDBench P2860 needs > 3.5 GB)
+    big = big_endpoint or endpoints[0]
+    multiplicity_statistic(predicates, stats_dir, args.reuse_stats, big, 5, rng)
+    hll_statistic(predicates, stats_dir, args.reuse_stats, big, occurrences, 2)
 
 
 def _fetch_sketches(keys, endpoints, timeout_s):

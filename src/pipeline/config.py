@@ -18,6 +18,9 @@ DEFAULTS = {
     "splits": {"heldout_templates": 0, "val": 0.1, "test": "generated", "seed": 0},
     "external_test": [],
     "labels": {"subquery_timeout_s": 15},
+    # big_endpoint: the QLever instance (with more memory) for the per-predicate statistics, multiplicities and HLL
+    # sketches (COUNT/SELECT DISTINCT over a whole predicate); default the first of graph.endpoints
+    "stats": {"big_endpoint": None},
     "methods": ["ours", "gnce", "fice", "qlever"],
     "timeout_s": 60,
 }
