@@ -13,6 +13,8 @@ Formats, told apart per record:
 - FICE: `triples`, `y`, no `query`; gets the `query` string and `x` (constants) the other formats carry, then as GNCE.
   BGPgen (generators/bgpgen.py) writes GNCE's fields; its records are tagged `source: bgpgen`.
 A count of -1 (BGPgen: over its counting budget) or null means no count: such records go to failed/.
+Records with a blank node (`_:label`, e.g. Wikidata's "unknown value") are dropped: in a SPARQL query a blank node is a
+variable, so their count is not that of the query with the term as a constant, which the features describe.
 
 Written as our generator writes them: `queries/statistics_based_<shape>.json` for queries with a count and
 `queries/failed/statistics_based_<shape>_qlever_failed.json` for those without (failed files of the source, and
@@ -102,6 +104,12 @@ def from_fice(record):
     return {**record, "x": x, "query": query, "triples": triples}
 
 
+def has_blank_node(record):
+    triples = record["triples"]
+    triples = ast.literal_eval(triples) if isinstance(triples, str) else triples
+    return any(str(term).startswith("_:") for t in triples for term in t[:3])
+
+
 def to_ours(record, shape, source=None):
     fmt = record_format(record)
     if fmt == "ours":
@@ -118,15 +126,20 @@ def to_ours(record, shape, source=None):
 def import_shape(generate, shape, queries_dir, log=print, files=None, source=None):
     """`files` ({"kept": [...], "failed": [...]}) instead of generate.source; `source` tags the records."""
     files = files if files is not None else source_files(generate)[shape]
-    kept, failed = [], []
+    kept, failed, blank = [], [], 0
     for kind, paths in files.items():
         for path in paths:
             with open(path) as f:
                 records = json.load(f)
             for record in records:
                 record = to_ours(record, shape, source)
+                if has_blank_node(record):
+                    blank += 1
+                    continue
                 (failed if kind == "failed" or _missing_count(record.get("y")) else kept).append(record)
             log(f"read {len(records):,} {kind} queries from {path}")
+    if blank:
+        log(f"{shape}: dropped {blank:,} queries with a blank node")
     for path, records in ((kept_path(queries_dir, shape), kept), (failed_path(queries_dir, shape), failed)):
         if path.exists():
             path.unlink()
