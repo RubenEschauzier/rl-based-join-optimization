@@ -23,6 +23,7 @@ are kept and a rerun resumes.
 """
 import hashlib
 import json
+import os
 import queue
 import re
 import shutil
@@ -123,6 +124,9 @@ def _key(record):
     return hashlib.sha256(record["query"].encode()).hexdigest()[:16]
 
 
+ACCESS_TOKEN_ENV = "QLEVER_ACCESS_TOKEN"  # sent as a Bearer header, so count_timeout_s may exceed the server's -s
+
+
 class EndpointDown(RuntimeError):
     pass
 
@@ -147,6 +151,7 @@ def count_all(records, endpoints, timeout_s, counts_path, log):
     for r in todo:
         jobs.put(r)
     progress = {"n": 0, "last": time.time()}
+    access_token = os.environ.get(ACCESS_TOKEN_ENV) or None
 
     def worker(endpoint):
         session = requests.Session()
@@ -158,7 +163,7 @@ def count_all(records, endpoints, timeout_s, counts_path, log):
             start = time.perf_counter()
             full = (1 << len(r["triples"])) - 1
             y, error = count_with_reason(session, endpoint, count_query([" ".join(t[:3]) for t in r["triples"]],
-                                                                         full), timeout_s)
+                                                                         full), timeout_s, access_token)
             if error is not None and error not in FLAGGED:
                 down.append(f"{endpoint}: {error} on query {r['external_id']}")
                 return
@@ -179,7 +184,9 @@ def count_all(records, endpoints, timeout_s, counts_path, log):
     for t in threads:
         t.join()
     if down:
-        raise EndpointDown(f"counting stopped, {len(done)} of {len(records)} counts kept for a rerun: {down[0]}")
+        hint = (f" (a timeout above the server's default needs its access token in ${ACCESS_TOKEN_ENV})"
+                if "http_403" in down[0] and not access_token else "")
+        raise EndpointDown(f"counting stopped, {len(done)} of {len(records)} counts kept for a rerun: {down[0]}{hint}")
     return done
 
 

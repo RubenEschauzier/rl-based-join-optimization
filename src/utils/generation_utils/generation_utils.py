@@ -12,6 +12,7 @@ from rdflib.graph import Graph
 import rdflib
 import requests
 from rdflib.plugins.sparql.processor import prepareQuery
+import src.utils.rdflib_unicode_fix  # noqa: F401  (spec-conform \u escapes in prepareQuery)
 from tqdm import tqdm
 
 ENDPOINT_LIMIT = 10000

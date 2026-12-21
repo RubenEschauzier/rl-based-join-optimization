@@ -48,9 +48,10 @@ def eviction_query(session, endpoint):
 
 
 def count_on_endpoint(session, endpoint, query, timeout_s):
-    response = session.post(endpoint, params={"timeout": f"{int(timeout_s)}s"}, data=query,
+    # bytes: requests sends a str body as Latin-1, which breaks non-ASCII literals (rdflib's n3() unescapes \u)
+    response = session.post(endpoint, params={"timeout": f"{int(timeout_s)}s"}, data=query.encode("utf-8"),
                             headers={"Accept": "application/sparql-results+json",
-                                     "Content-Type": "application/sparql-query"},
+                                     "Content-Type": "application/sparql-query; charset=utf-8"},
                             timeout=timeout_s + 30)
     if response.status_code != 200:
         return None

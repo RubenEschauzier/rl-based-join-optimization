@@ -140,7 +140,7 @@ def count(args):
 
     def answers(endpoint):              # health check, in parallel with a short timeout
         try:
-            response = requests.get(endpoint, params={"query": "SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }"},
+            response = requests.get(endpoint, params={"query": "SELECT * WHERE { ?s ?p ?o } LIMIT 1"},
                                     headers={"Accept": "application/sparql-results+json"}, timeout=10)
             return response.status_code == 200
         except requests.RequestException:

@@ -235,17 +235,20 @@ def final_count_task(candidate, timeout_s):
 SERVER_DIED_AFTER_S = 2.0
 
 
-def count_with_reason(session, endpoint, query, timeout_s):
+def count_with_reason(session, endpoint, query, timeout_s, access_token=None):
     """(rows, None) or (None, why): QLever answers a timeout with HTTP 429 "Operation timed out" and a query
     over its memory limit with HTTP 500 "Tried to allocate ...". Why is timeout / memory / client_timeout /
     connection (the endpoint is down) / server_died (the connection broke while the query ran: the query
-    may have killed the instance) / http_<status> / bad_reply."""
+    may have killed the instance) / http_<status> / bad_reply. QLever refuses a timeout above its default (-s)
+    with HTTP 403 unless the request carries its access token."""
     start = time.perf_counter()
+    headers = {"Accept": "application/sparql-results+json", "Content-Type": "application/sparql-query; charset=utf-8"}
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
     try:
-        response = session.post(endpoint, params={"timeout": f"{int(timeout_s)}s"}, data=query,
-                                headers={"Accept": "application/sparql-results+json",
-                                         "Content-Type": "application/sparql-query"},
-                                timeout=timeout_s + 30)
+        # bytes: requests sends a str body as Latin-1, which breaks non-ASCII literals
+        response = session.post(endpoint, params={"timeout": f"{int(timeout_s)}s"}, data=query.encode("utf-8"),
+                                headers=headers, timeout=timeout_s + 30)
     except requests.ConnectTimeout:
         return None, "connection"
     except requests.Timeout:
