@@ -138,10 +138,69 @@ class EntityReadIn(nn.Module):
         return self.out(torch.cat([sum_max(m, owner, n_entities_local), H_S.index_select(0, own_super)], 1))
 
 
-class QuotientFactorEncoder(nn.Module):
-    """The index (build.py output) as buffers plus Stage A and Stage B."""
+MOMENT_TRANSFORMS = ("none", "count_only", "coarse", "heavy_light")
 
-    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False):
+
+def _round_log2(linear):
+    """Every positive value to the nearest power of two (one log2 step); zeros stay zero."""
+    out = np.zeros_like(linear)
+    pos = linear > 0
+    out[pos] = np.exp2(np.round(np.log2(linear[pos])))
+    return out
+
+
+def transform_moments(ptr, feat, moments, mode, heavy_s1=256.0, hub_degree=1024.0):
+    """E-mom (paper/EGO_HUB_ENCODER_SPEC.md section 9): the incidence moments [nnz, 6] (log1p of count,
+    sum d_rev, sum d_rev^2, sum d_rev^3, max d_rev, max total degree), changed at load time. The count is
+    kept in every mode (it is d_f(e), known from the store's statistics).
+      count_only:  the other five moments zeroed.
+      coarse:      the other five rounded to one log2 step, on every row.
+      heavy_light: exact for every row of an (entity, feature) pair that is heavy (sum d_rev over its
+                   rows >= heavy_s1, or some neighbour with total degree > hub_degree: a non-zero hub part)
+                   or trivial (every neighbour has d_rev = 1, so all moments follow from the count);
+                   coarse elsewhere.
+    Returns (moments, stats); stats has the share of rows and (entity, feature) pairs changed."""
+    if mode == "none":
+        return moments, {}
+    if mode not in MOMENT_TRANSFORMS:
+        raise ValueError(f"moment_transform {mode!r} not in {MOMENT_TRANSFORMS}")
+    out = moments.copy()
+    if mode == "count_only":
+        out[:, 1:] = 0
+        return out, {"rows_changed": 1.0}
+    linear = np.expm1(moments[:, 1:].astype(np.float64))
+    coarse = np.log1p(_round_log2(linear)).astype(moments.dtype)
+    if mode == "coarse":
+        out[:, 1:] = coarse
+        return out, {"rows_changed": 1.0}
+    # heavy_light: group the rows by (entity, feature) over their supernodes
+    owner = np.repeat(np.arange(len(ptr) - 1, dtype=np.int64), np.diff(ptr))
+    key = owner * (int(feat.max()) + 1 if len(feat) else 1) + feat.astype(np.int64)
+    order = None if np.all(key[1:] >= key[:-1]) else np.argsort(key, kind="stable")
+    k = key if order is None else key[order]
+    starts = np.flatnonzero(np.r_[True, k[1:] != k[:-1]])
+    pick = (lambda a: a) if order is None else (lambda a: a[order])
+    s1 = np.add.reduceat(pick(linear[:, 0]), starts)
+    max_degree = np.maximum.reduceat(pick(linear[:, 4]), starts)
+    trivial_row = moments[:, 1] == moments[:, 0]          # s1 == count: same float64 value before log1p/fp16
+    trivial = np.minimum.reduceat(pick(trivial_row).astype(np.int8), starts).astype(bool)
+    heavy = (s1 >= heavy_s1) | (max_degree > hub_degree)
+    exact_group = heavy | trivial
+    exact_row = np.repeat(exact_group, np.diff(np.r_[starts, len(k)]))
+    if order is not None:
+        exact_row[order] = exact_row.copy()
+    out[~exact_row, 1:] = coarse[~exact_row]
+    return out, {"pairs": int(len(starts)), "pairs_heavy": float(heavy.mean()),
+                 "pairs_trivial": float((trivial & ~heavy).mean()), "pairs_changed": float(1 - exact_group.mean()),
+                 "rows_changed": float(1 - exact_row.mean())}
+
+
+class QuotientFactorEncoder(nn.Module):
+    """The index (build.py output) as buffers plus Stage A and Stage B. moment_transform changes the
+    incidence moments at load time (transform_moments); qc_moments reads the same rows, so it sees them too."""
+
+    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False,
+                 moment_transform="none", heavy_s1=256.0, hub_degree=1024.0):
         super().__init__()
         directory = Path(index_directory)
         q = np.load(directory / "quotient_graph.npz")
@@ -162,9 +221,16 @@ class QuotientFactorEncoder(nn.Module):
             self.register_buffer(name, value, persistent=False)
             self._graph_keys.append(name)
         inc = np.load(directory / "entity_incidence.npz")
-        for name, value in [("inc_ptr", as_long(inc["ptr"])), ("inc_feat", torch.as_tensor(inc["feat"])),
+        inc_ptr, inc_feat = inc["ptr"], inc["feat"]
+        inc_moments, stats = transform_moments(inc_ptr, inc_feat, inc["moments"], moment_transform,
+                                               heavy_s1, hub_degree)
+        self.moment_stats = stats
+        if stats:
+            print(f"[qf] moment_transform {moment_transform}: "
+                  + ", ".join(f"{k} {v:.4g}" for k, v in stats.items()), flush=True)
+        for name, value in [("inc_ptr", as_long(inc_ptr)), ("inc_feat", torch.as_tensor(inc_feat)),
                             ("inc_super", torch.as_tensor(inc["super_id"])),
-                            ("inc_moments", torch.as_tensor(inc["moments"]))]:
+                            ("inc_moments", torch.as_tensor(inc_moments))]:
             self.register_buffer(name, value, persistent=False)
         self.gnn = QuotientFactorGNN(self.n_features, hidden, layers, super_feature_moments, checkpoint)
         self.read_in = EntityReadIn(hidden)

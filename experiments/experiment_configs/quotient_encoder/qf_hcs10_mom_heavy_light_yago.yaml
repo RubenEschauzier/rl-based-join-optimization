@@ -1,0 +1,37 @@
+# E8j / E-mom (paper/EGO_HUB_ENCODER_SPEC.md section 9): the pipeline's YAGO ours run
+# qf_hcs10-13-12-2026-17-06-35 (exact moments, best epoch 45, val 1.0842) with moments heavy_light at load time.
+data:
+  dataset_train: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/methods/ours/features/dataset_train
+  dataset_val: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/methods/ours/features/dataset_val
+  subquery_labels_train: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/labels/subquery_labels_train.json
+  subquery_labels_val: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/labels/subquery_labels_val.json
+encoder:
+  checkpoint: true
+  hidden: 128
+  incidence_on_gpu: true
+  layers: 3
+  moment_transform: heavy_light
+  super_feature_moments: true
+index:
+  directory: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/methods/ours/index
+joint:
+  embed_slice:
+  - 8
+  - 136
+  mode: replace
+  use_pair_stats: true
+  use_qc_edge: true
+model_config: /users/reschauz/rl-based-join-optimization/experiments/model_configs/pretrain_model/dual_stream_triple_edge_transformer_hll_pairstats.yaml
+training:
+  batch_size: 64
+  encoder_lr: 0.0001
+  grad_clip: 10.0
+  lr: 0.0001
+  n_epoch: 50
+  name: qf_hcs10_mom_heavy_light
+  num_workers: 1
+  output_root: /users/reschauz/rl-based-join-optimization/data/pipeline/yago/methods/ours/ablations
+  seed: 0
+  subquery_fraction: 0.35
+  subquery_val_examples: 20000
+  weight_decay: 0.0

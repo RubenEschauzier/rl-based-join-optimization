@@ -54,7 +54,10 @@ def build_model(cfg, device):
     enc_cfg, joint_cfg = cfg["encoder"], cfg["joint"]
     encoder = QuotientFactorEncoder(cfg["index"]["directory"], hidden=enc_cfg["hidden"], layers=enc_cfg["layers"],
                                     super_feature_moments=enc_cfg["super_feature_moments"],
-                                    checkpoint=enc_cfg.get("checkpoint", False))
+                                    checkpoint=enc_cfg.get("checkpoint", False),
+                                    moment_transform=enc_cfg.get("moment_transform", "none"),
+                                    heavy_s1=enc_cfg.get("heavy_s1", 256.0),
+                                    hub_degree=enc_cfg.get("hub_degree", 1024.0))
     decoder = ModelFactory(cfg["model_config"]).load_gine_conv()
     model = JointQuotientEstimator(encoder, decoder, mode=joint_cfg["mode"], embed_slice=joint_cfg["embed_slice"],
                                    use_pair_stats=joint_cfg["use_pair_stats"], use_qc_edge=joint_cfg["use_qc_edge"],

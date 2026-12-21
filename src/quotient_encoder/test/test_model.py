@@ -159,3 +159,46 @@ def test_scatter_max_matches_autograd():
     (ref * w).sum().backward()
     assert torch.allclose(ScatterMax.apply(src.detach(), index, 10), ref.detach())
     assert torch.allclose(ours, src.grad)
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_transform_moments_matches_per_pair_reference(shuffled):
+    from src.quotient_encoder.model import transform_moments
+    rng = np.random.default_rng(3)
+    counts = rng.integers(0, 6, 300)
+    ptr = np.r_[0, np.cumsum(counts)]
+    feat = rng.integers(0, 4, ptr[-1]).astype(np.int16)
+    if not shuffled:                                         # build order: sorted by feature within an entity
+        for e in range(300):
+            feat[ptr[e]:ptr[e + 1]].sort()
+    n = rng.integers(1, 20, ptr[-1]).astype(np.float64)
+    trivial = rng.random(ptr[-1]) < 0.3
+    s1 = np.where(trivial, n, n * rng.integers(1, 300, ptr[-1]))
+    mt = rng.choice([5.0, 50.0, 5000.0], ptr[-1], p=[0.6, 0.35, 0.05])
+    lin = np.stack([n, s1, s1 * 3, s1 * 9, s1 / n, mt], 1)
+    moments = np.log1p(lin).astype(np.float16)
+
+    out, stats = transform_moments(ptr, feat, moments, "heavy_light")
+    back = np.expm1(moments[:, 1:].astype(np.float64))
+    for e in range(300):
+        rows = np.arange(ptr[e], ptr[e + 1])
+        for f in np.unique(feat[rows]):
+            r = rows[feat[rows] == f]
+            exact = (back[r, 0].sum() >= 256 or back[r, 4].max() > 1024
+                     or bool(np.all(moments[r, 1] == moments[r, 0])))
+            assert np.array_equal(out[r, 0], moments[r, 0])
+            if exact:
+                assert np.array_equal(out[r], moments[r])
+            else:
+                lin2 = np.expm1(out[r, 1:].astype(np.float64))
+                logs = np.log2(lin2[lin2 > 0])
+                assert np.allclose(logs, np.round(logs), atol=0.02)   # powers of two, up to fp16
+                ratio = lin2 / np.maximum(back[r], 1e-9)
+                assert np.all((ratio > 0.70) & (ratio < 1.42))        # within one half log2 step
+    assert 0 < stats["rows_changed"] < 1
+
+    count_only, _ = transform_moments(ptr, feat, moments, "count_only")
+    assert np.array_equal(count_only[:, 0], moments[:, 0]) and not count_only[:, 1:].any()
+    coarse, _ = transform_moments(ptr, feat, moments, "coarse")
+    assert np.array_equal(coarse[:, 0], moments[:, 0]) and not np.array_equal(coarse, moments)
+    assert transform_moments(ptr, feat, moments, "none")[0] is moments
