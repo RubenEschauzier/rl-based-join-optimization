@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from src.local_encoder.hub_rows import OTHER
+from src.local_encoder.codes import ResidualVQ
 from src.local_encoder.entities import EntityInputs
 from src.local_encoder.inputs import LocalInputs
 from src.quotient_encoder.model import (EntityReadIn, QuotientEncoder, ScatterMax, _block, _mlp, log_sum,
@@ -101,12 +102,24 @@ class LiteralHead(nn.Module):
 
 
 class LocalHubEncoder(QuotientEncoder):
-    """Quotient GNN + local graphs. Batches need entity_inputs (entities.LocalGraphCollate)."""
+    """Quotient GNN + local graphs. Batches need entity_inputs (entities.LocalGraphCollate).
 
-    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False):
+    codes = {M_train, M_eval, commitment} replaces z by its code: M bytes per entity, drawn per training batch from
+    the list M_train, where None means unquantised; literals get one code of literal_codewords entries."""
+
+    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False,
+                 codes=None):
         super().__init__(index_directory, hidden, layers, super_feature_moments, checkpoint)
         self.local = LocalEncoder(self.n_features, hidden)
         self.literal_head = LiteralHead(hidden)
+        self.codes = None
+        if codes is not None:
+            self.M_train, self.M_eval, self.commitment = codes["M_train"], codes["M_eval"], codes["commitment"]
+            sizes = [M for M in [*self.M_train, self.M_eval] if M is not None]
+            if min(sizes, default=0) < 1:
+                raise ValueError("codes need at least one M >= 1 in M_train or M_eval")
+            self.codes = ResidualVQ(hidden, max(sizes))
+            self.literal_codes = ResidualVQ(hidden, 1, codes.get("literal_codewords", 65536))
 
     def batch_rows(self, batch, entity_ids):
         x = batch.entity_inputs
@@ -119,9 +132,16 @@ class LocalHubEncoder(QuotientEncoder):
 
     def encode_inputs(self, x: EntityInputs, H_S, H_R):
         z = self.local(x.local, H_S, H_R)
+        M = None
+        if self.codes is not None:
+            M = self.M_train[int(torch.randint(len(self.M_train), (1,)))] if self.training else self.M_eval
+            z, loss = self.codes(z, M)
         n_literals = int((x.state >= len(z)).sum())
         literals = self.literal_head(n_literals, x.subject_to, z.index_select(0, x.subject),
                                      H_R.index_select(0, x.subject_pred), x.subject_weight)
+        if self.codes is not None:
+            literals, literal_loss = self.literal_codes(literals, None if M is None else 1)
+            self.aux_loss = self.commitment * (loss + literal_loss)
         return torch.cat([z, literals]).index_select(0, x.state)
 
 

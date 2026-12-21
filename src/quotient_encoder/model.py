@@ -205,7 +205,9 @@ def as_long(a):
 class QuotientEncoder(nn.Module):
     """The quotient graph (build.py output) as buffers, Stage A, and the exact moments of (entity, feature)
     requests. Subclasses encode the entities: batch_rows gives the moment rows (owner, feature, supernode, moments)
-    of a batch's distinct entities, encode_batch their H_V."""
+    of a batch's distinct entities, encode_batch their H_V. aux_loss: set by encode_batch, added to the training loss."""
+
+    aux_loss = 0.0
 
     def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False):
         super().__init__()

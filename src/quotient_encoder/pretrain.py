@@ -62,7 +62,7 @@ def build_model(cfg, device):
     if "local" in enc_cfg:
         if enc_cfg.get("moment_transform", "none") != "none":
             raise ValueError("moment_transform applies to the incidence rows, which the local encoder does not read")
-        encoder = LocalHubEncoder(cfg["index"]["directory"], **shared)
+        encoder = LocalHubEncoder(cfg["index"]["directory"], **shared, codes=enc_cfg["local"].get("codes"))
     else:
         encoder = QuotientFactorEncoder(cfg["index"]["directory"], **shared,
                                         moment_transform=enc_cfg.get("moment_transform", "none"),
@@ -227,7 +227,7 @@ def main():
             batch = batch.to(device)
             optimizer.zero_grad()
             loss = censored_l1(cardinality(model(batch)), batch.y.view(-1), batch.censor.view(-1))
-            loss.backward()
+            (loss + model.encoder.aux_loss).backward()
             if tr.get("grad_clip"):
                 torch.nn.utils.clip_grad_norm_(params, tr["grad_clip"])
             optimizer.step()
