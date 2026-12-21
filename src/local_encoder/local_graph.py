@@ -33,11 +33,11 @@ class LocalGraphBatch:
     edge_drev: np.ndarray       # [E] d_{rev f}(v)
     mom_node: np.ndarray        # [R] node index of u
     mom_feat: np.ndarray        # [R]
-    mom: np.ndarray             # [R, 6] see _moments
+    mom: np.ndarray             # [R, 6] see group_moments
     graph_edges: np.ndarray     # [B]
     graph_mass_bound: np.ndarray  # [B] local_graph_sizes of the centre, before truncation
     n_collapsed: np.ndarray     # [B]
-    node_block: np.ndarray | None = None  # [N] quotient block
+    D: int                      # hub threshold
 
 
 def hub_mask(g: GraphView, D):
@@ -64,12 +64,12 @@ def entity_moments(g: GraphView, entities, chunk_edges=10_000_000):
     parts = [(np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros((0, 6)))]
     for a, b in edge_chunks(g.deg[entities], chunk_edges):
         pos, f, v = edges_at(g, entities[a:b])
-        first, _, moments = _moments(pos, f, feature_degree(g, v, g.reverse(f)), g.deg[v])
+        first, _, moments = group_moments(pos, f, feature_degree(g, v, g.reverse(f)), g.deg[v])
         parts.append((entities[a:b][pos[first]], f[first], moments))
     return tuple(np.concatenate(column) for column in zip(*parts))
 
 
-def extract_local_graphs(g: GraphView, centres, D, n_max=None, block=None):
+def extract_local_graphs(g: GraphView, centres, D, n_max=None):
     """The local graphs of the given centres at hub threshold D.
 
     n_max (training only) collapses the heaviest light neighbours of any graph with more than n_max edges.
@@ -96,7 +96,7 @@ def extract_local_graphs(g: GraphView, centres, D, n_max=None, block=None):
     expanded_graph, expanded_id = np.divmod(expanded_key, n)
     pos, feat, v = edges_at(g, expanded_id)
     drev = feature_degree(g, v, g.reverse(feat))
-    first, row, moments = _moments(pos, feat, drev, g.deg[v])
+    first, row, moments = group_moments(pos, feat, drev, g.deg[v])
 
     node_key, index = np.unique(np.concatenate([expanded_key, expanded_graph[pos] * n + v]), return_inverse=True)
     src, dst = index[:len(expanded_key)][pos], index[len(expanded_key):]
@@ -111,8 +111,7 @@ def extract_local_graphs(g: GraphView, centres, D, n_max=None, block=None):
         edge_src=src, edge_dst=dst, edge_feat=feat, edge_df=moments[row, 0].astype(np.int64), edge_drev=drev,
         mom_node=src[first], mom_feat=feat[first], mom=moments,
         graph_edges=np.bincount(node_graph[src], minlength=B), graph_mass_bound=mass_bound,
-        n_collapsed=np.bincount(nb_graph[nb_role == COLLAPSED], minlength=B),
-        node_block=None if block is None else block[node_id])
+        n_collapsed=np.bincount(nb_graph[nb_role == COLLAPSED], minlength=B), D=D)
 
 
 def _light_mass(group, deg, D, n_groups):
@@ -131,7 +130,7 @@ def _heaviest(graph, deg, excess):
     return mask
 
 
-def _moments(node, f, drev, deg):
+def group_moments(node, f, drev, deg):
     """Moments over the edges of each (node, f); the edges must be sorted by (node, f).
 
     Returns the first edge of each group, the group of each edge, and per group

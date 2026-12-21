@@ -10,12 +10,14 @@ import numpy as np
 import pytest
 
 from src.local_encoder.graph import open_graph, ranges
+from src.local_encoder.hub_rows import hub_rows
 from src.local_encoder.local_graph import (CENTRE, LIGHT, centres_of, entity_moments, extract_local_graphs, hub_mask,
                                            local_graph_sizes)
 
 GRAPH = Path("data/statistics_based_generation/yago/graph.npz")
 MEASURED = Path("paper/results/hub_budget/yago.json")
 INCIDENCE = Path("data/quotient_encoder/yago_hcs10/entity_incidence.npz")
+QUOTIENT = Path("data/quotient_encoder/yago_hcs10/quotient_graph.npz")
 
 pytestmark = pytest.mark.skipif(os.environ.get("LOCAL_GRAPH_YAGO") != "1" or not GRAPH.exists(),
                                 reason="set LOCAL_GRAPH_YAGO=1 (needs the local YAGO graph)")
@@ -91,3 +93,14 @@ def test_moments_match_incidence(g):
     # The incidence rows are log1p in float16, so off by up to ~0.016 in log space.
     err = np.abs(np.log1p(m) - np.log1p(expected))
     assert err.max() < 0.02, err.max(axis=0)
+
+
+def test_hub_rows_match_incidence(g):
+    inc = np.load(INCIDENCE)
+    ptr = inc["ptr"]
+    rows = hub_rows(g, 1024, np.load(QUOTIENT)["entity_super"], r_max=10 ** 9)
+    idx, _ = ranges(ptr[rows.entity], ptr[rows.entity + 1] - ptr[rows.entity])
+    np.testing.assert_array_equal(np.diff(rows.ptr), ptr[rows.entity + 1] - ptr[rows.entity])
+    np.testing.assert_array_equal(rows.feat, inc["feat"][idx])
+    np.testing.assert_array_equal(rows.block, inc["super_id"][idx])
+    np.testing.assert_allclose(np.log1p(rows.moments), inc["moments"][idx], atol=0.02)
