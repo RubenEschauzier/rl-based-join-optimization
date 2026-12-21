@@ -125,7 +125,10 @@ def main():
     # which matters on nodes with a hard disk (one seek is ~10 ms, a typical query ~30 ms).
     pinned_mb = 0
     if not no_pin:
-        pinned_mb = pin_index_in_memory.start(qlever_dir, index_name, dry_run=dry_run) // 2**20
+        # QLEVER_PIN_FILES (optional): lock only these files (e.g. "index.pso,index.pos"), for an index
+        # too large to lock whole; default: the whole index.
+        pinned_mb = pin_index_in_memory.start(qlever_dir, index_name, dry_run=dry_run,
+                                              only=env_vars.get("QLEVER_PIN_FILES")) // 2**20
 
     # Calculate Hardware Limits
     all_cores = physical_cores()

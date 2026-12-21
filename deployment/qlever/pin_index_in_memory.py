@@ -31,7 +31,17 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 PROT_READ, MAP_SHARED = 1, 1
 
 
-def index_files(qlever_dir, index_name):
+def index_files(qlever_dir, index_name, only=None):
+    """The index files to lock. `only` (e.g. "index.pso,index.pos"; env QLEVER_PIN_FILES): lock just the
+    files named `<index_name>.<part>` for these parts, for an index that does not fit in RAM whole; the rest
+    is read through the page cache. None or empty: every file QLever reads at query time."""
+    if only:
+        parts = [part.strip() for part in only.split(",") if part.strip()]
+        files = [os.path.join(qlever_dir, f"{index_name}.{part}") for part in parts]
+        missing = [f for f in files if not os.path.isfile(f)]
+        if missing:
+            sys.exit(f"Error: files to pin not found: {', '.join(missing)}")
+        return files
     files = []
     for name in sorted(os.listdir(qlever_dir)):
         if not name.startswith(index_name + "."):
@@ -98,10 +108,11 @@ def stop(qlever_dir, dry_run=False):
     print(f"Stopped index pinner (pid {pid}).")
 
 
-def start(qlever_dir, index_name, dry_run=False, timeout_s=1800):
-    """Start the pinner and return once every index page is locked; returns the bytes locked."""
+def start(qlever_dir, index_name, dry_run=False, timeout_s=1800, only=None):
+    """Start the pinner and return once every index page is locked; returns the bytes locked.
+    `only`: see index_files."""
     qlever_dir = os.path.abspath(qlever_dir)
-    files = index_files(qlever_dir, index_name)
+    files = index_files(qlever_dir, index_name, only)
     if not files:
         sys.exit(f"Error: no index files for '{index_name}' in {qlever_dir}.")
     n_bytes = pinned_bytes(files)
