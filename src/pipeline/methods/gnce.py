@@ -21,7 +21,8 @@ Steps:
   for the embeddings. Empty results keep y = 0 (handled by the empty-result patch).
   -> methods/gnce/export/<variant>/{train,val}.json, methods/gnce/export/unlabelled/<split>.json
 - gnce_rdf2vec: their scripts/generate_embeddings.py over the first QLever endpoint, on the entities of every
-  exported file (`use_all_entities: false`).
+  exported file (`use_all_entities: false`). With `rdf2vec.walker: streaming` (WDBench, where theirs runs out of
+  memory) the same settings streamed over several endpoints, resumable: src/pipeline/methods/gnce_walks.py.
   -> methods/gnce/rdf2vec/<dataset>/<dataset>_embeddings.json
 - gnce_embeddings: every constant subject and object of every exported query has an embedding (GNCE raises
   KeyError otherwise; a predicate without one gets a fixed random vector there, which is only counted here).
@@ -71,6 +72,10 @@ DEFAULTS = {
     "variants": list(VARIANTS),
     "env": "external/envs/gnce",
     "endpoint": None,                # rdf2vec walks; default the first of graph.endpoints
+    # walker "theirs": their generate_embeddings.py; "streaming": gnce_walks.py (same settings, WDBench scale) over
+    # `endpoints` (default graph.endpoints), one walk process each, occurrences from the graph arrays in
+    # `graph_arrays` (default <graph.cache>/graph), Word2Vec on `w2v_workers` threads
+    "rdf2vec": {"walker": "theirs", "endpoints": None, "graph_arrays": None, "w2v_workers": 8},
     "export_seed": 0,
     # their configs/gnce_example.yaml, with our train / val split instead of train_ratio
     "train": {"epochs": 40, "learning_rate": 0.0001, "weight_decay": 0.0, "batch_size": 32, "seed": 42,
@@ -340,6 +345,8 @@ def rdf2vec_config(cfg, query_files):
 
 
 def run_rdf2vec(ctx):
+    if settings(ctx.cfg)["rdf2vec"]["walker"] == "streaming":
+        return run_rdf2vec_streaming(ctx)
     variants = settings(ctx.cfg)["variants"]
     work = method_dir(ctx.root) / "rdf2vec"
     if work.exists():
@@ -350,6 +357,42 @@ def run_rdf2vec(ctx):
     code = code_dir(ctx.root, variants[0])
     ctx.run_cmd([env_python(ctx.cfg), code / "scripts" / "generate_embeddings.py", "--config", config], cwd=work,
                 env={"PYTHONPATH": str(code)}, stamp=True)
+
+
+def run_rdf2vec_streaming(ctx):
+    """gnce_walks.py: roots and predicates of the exported files, walks (kept across reruns while the roots stay the
+    same: the walker resumes), Word2Vec, occurrences, their JSON."""
+    from src.pipeline.methods import gnce_walks
+    s = settings(ctx.cfg)
+    r = s["rdf2vec"]
+    work = method_dir(ctx.root) / "rdf2vec"
+    walks = work / "walks"
+    work.mkdir(parents=True, exist_ok=True)
+    roots, predicates = gnce_walks.query_terms(exported_files(ctx.root, s["variants"]))
+    roots_file, predicates_file = work / "roots.json", work / "predicates.json"
+    if roots_file.exists() and json.loads(roots_file.read_text()) != roots and walks.exists():
+        ctx.log("roots changed: walking again")
+        shutil.rmtree(walks)
+    roots_file.write_text(json.dumps(roots))
+    predicates_file.write_text(json.dumps(predicates))
+    ctx.log(f"{len(roots):,} roots ({sum(t.startswith(chr(34)) for t in roots):,} literals), "
+            f"{len(predicates):,} predicates")
+    endpoints = [str(e).rstrip("/") for e in (r["endpoints"] or ctx.cfg["graph"]["endpoints"])]
+    w, v = gnce_walks.WALKER, gnce_walks.WORD2VEC
+    ctx.run_cmd([env_python(ctx.cfg), REPO / "streaming_pyrdf2vec.py", "--endpoint", endpoints[0],
+                 "--endpoints", ",".join(endpoints), "--entities_file", roots_file, "--output", walks, "--resume",
+                 "--num_walks", w["num_walks"], "--depth", w["depth"], "--dimensions", v["dimensions"],
+                 "--epochs", v["epochs"], "--window", v["window"], "--min_count", v["min_count"], "--sg", v["sg"],
+                 "--workers", r["w2v_workers"], "--no_json"], cwd=REPO, stamp=True)
+    graph = repo_path(r["graph_arrays"] or Path(ctx.cfg["graph"]["cache"]) / "graph")
+    occ = work / "occurrences.json"
+    script = Path(gnce_walks.__file__)
+    ctx.run_cmd([sys.executable, script, "occurrences", "--graph", graph, "--terms", roots_file,
+                 "--predicates", predicates_file, "--out", occ], stamp=True)
+    ctx.run_cmd([env_python(ctx.cfg), script, "convert", "--model", walks / "embeddings.model",
+                 "--terms", roots_file, "--predicates", predicates_file, "--occurrences", occ,
+                 "--out", embeddings_path(ctx.root, ctx.cfg["dataset"]), "--report", work / "streaming_report.json"],
+                stamp=True)
 
 
 def check_rdf2vec(ctx):

@@ -4,17 +4,21 @@ import multiprocessing
 import os
 import json
 import glob
+import hashlib
 import shutil
 from concurrent.futures import ProcessPoolExecutor
 
+import pyrdf2vec.utils.validation
 from pyrdf2vec.graphs import KG
+
+# pyrdf2vec checks a remote KG's URL with a HEAD request (even with skip_verify); QLever answers HEAD with 405
+pyrdf2vec.utils.validation.is_valid_url = lambda url: True
 from pyrdf2vec.walkers import RandomWalker
 from gensim.models import Word2Vec as GensimWord2Vec
 from gensim.models.callbacks import CallbackAny2Vec
 from rdflib import URIRef
+import requests
 from tqdm import tqdm
-
-from src.datastructures.query import ProcessQuery
 
 
 class WalksCorpus:
@@ -122,15 +126,55 @@ def _init_walk_worker(endpoints, depth, num_walks):
     _WORKER["depth"], _WORKER["num_walks"] = depth, num_walks
 
 
+def is_literal(entity):
+    return entity.startswith('"')
+
+
+def literal_token(literal):
+    """A literal's word in the walks: its value can hold spaces, and the corpus is split on whitespace."""
+    return "lit:" + hashlib.md5(literal.encode()).hexdigest()
+
+
+def _literal_subjects(literal, limit):
+    """[(s, p)] of up to `limit` triples with the literal (in SPARQL syntax, as in the queries) as object; None
+    when the endpoint rejects the literal (400: not a valid SPARQL literal)."""
+    query = f"SELECT ?s ?p WHERE {{ ?s ?p {literal} }} LIMIT {limit}"
+    resp = requests.post(_WORKER["endpoint"], data={"query": query},
+                         headers={"Accept": "application/sparql-results+json"}, timeout=300)
+    if resp.status_code == 400:
+        return None
+    resp.raise_for_status()
+    return [(b["s"]["value"], b["p"]["value"]) for b in resp.json()["results"]["bindings"] if b["s"]["type"] == "uri"]
+
+
+def _walk_literals(kg, literals):
+    """A literal cannot start a walk over SPARQL. Its walks enter it through its subjects instead: for each of up to
+    num_walks triples (s, p, literal), the walk `literal p s ...` goes on forward from s, depth - 1 hops."""
+    forward = RandomWalker(max_depth=_WORKER["depth"] - 1, max_walks=1, with_reverse=False, md5_bytes=None)
+    out = []
+    for literal in literals:
+        pairs = _literal_subjects(literal, _WORKER["num_walks"])
+        if not pairs:
+            out.append((literal, [], None))
+            continue
+        tails = forward.extract(kg, [s for s, _ in pairs], verbose=0)
+        token = literal_token(literal)
+        out.append((literal, [" ".join([token, p, *(walks[0] if walks else (s,))])
+                              for (s, p), walks in zip(pairs, tails)], None))
+    return out
+
+
 def _walk_chunk(entities):
     """Walks of a chunk of entities: [(entity, [walk line, ...] or None, error or None)]."""
-    kg = KG(_WORKER["endpoint"], is_remote=True)
+    kg = KG(_WORKER["endpoint"], is_remote=True, skip_verify=True)
     walker = RandomWalker(max_depth=_WORKER["depth"], max_walks=_WORKER["num_walks"], with_reverse=True,
                           md5_bytes=None)
+    iris = [e for e in entities if not is_literal(e)]
+    literals = [e for e in entities if is_literal(e)]
     try:
-        walks = walker.extract(kg, entities, verbose=0)
+        walks = walker.extract(kg, iris, verbose=0) if iris else []
         return [(entity, [" ".join(walk) for walk in entity_walks], None)
-                for entity, entity_walks in zip(entities, walks)]
+                for entity, entity_walks in zip(iris, walks)] + (_walk_literals(kg, literals) if literals else [])
     except Exception as e:
         return [(entity, None, str(e)) for entity in entities]
 
@@ -192,6 +236,10 @@ def main():
     parser.add_argument("--window", type=int, default=5, help="Word2Vec window size.")
     parser.add_argument("--min_count", type=int, default=5, help="Word2Vec min count")
     parser.add_argument("--epochs", type=int, default=5, help="Word2Vec epochs.")
+    parser.add_argument("--sg", type=int, default=1, choices=(0, 1),
+                        help="Word2Vec skip-gram (1) or CBOW (0; gensim's default, as pyrdf2vec and GNCE use it).")
+    parser.add_argument("--no_json", action="store_true",
+                        help="Skip the JSON of the whole vocabulary (too big at WDBench scale); embeddings.model has it.")
     parser.add_argument("--workers", type=int, default=4,
                         help="Word2Vec threads (corpus_file mode: scales with cores, no GIL).")
     parser.add_argument("--checkpoint_every", type=int, default=5,
@@ -211,6 +259,7 @@ def main():
         with open(args.entities_file, 'r') as f:
             entities = json.load(f)
     else:
+        from src.datastructures.query import ProcessQuery
         # NEW: Find files using the base directory and glob pattern, filtering for .json files explicitly
         search_path = os.path.join(args.base_dir, args.glob_pattern)
         query_paths = [
@@ -233,6 +282,7 @@ def main():
                             entities.add(str(entity))
         entities = list(entities)
 
+    words = [literal_token(e) if is_literal(e) else e for e in entities]   # the entities as walk tokens
     skip = set()
     if args.skip_entities_file:
         with open(args.skip_entities_file, 'r') as f:
@@ -266,12 +316,12 @@ def main():
         model.workers = args.workers
         print(f"Resuming Word2Vec from {checkpoint}: {done} of {args.epochs} epochs done")
     else:
-        model = GensimWord2Vec(vector_size=args.dimensions, window=args.window, sg=1, workers=args.workers,
+        model = GensimWord2Vec(vector_size=args.dimensions, window=args.window, sg=args.sg, workers=args.workers,
                                epochs=args.epochs, min_count=args.min_count)
         # corpus_file: gensim reads the walks in C, one thread per worker (the sentences iterator is GIL-bound)
         model.build_vocab(corpus_file=corpus, keep_raw_vocab=True)
-        missing_entities_walk = sum(e not in model.raw_vocab for e in entities)
-        insufficient_entities_walk = sum(0 < model.raw_vocab.get(e, 0) < args.min_count for e in entities)
+        missing_entities_walk = sum(e not in model.raw_vocab for e in words)
+        insufficient_entities_walk = sum(0 < model.raw_vocab.get(e, 0) < args.min_count for e in words)
         model.raw_vocab = {}                     # as gensim leaves it without keep_raw_vocab
         print(f"Missing entities from walks: {missing_entities_walk} out of {len(entities)}")
         print(f"Entities with insufficient occurrences: {insufficient_entities_walk} out of {len(entities)}")
@@ -285,9 +335,11 @@ def main():
 
     model.save(os.path.join(args.output, "embeddings.model"))
     print(f"Model saved to {os.path.join(args.output, 'model.json')}")
-    data = {key: model.wv[key].tolist() for key in model.wv.key_to_index}
-    missing_entities = validate_completeness_embeddings(model, entities)
+    missing_entities = validate_completeness_embeddings(model, words)
     print(f"Missing {missing_entities} entities out of {len(entities)} entities")
+    if args.no_json:
+        return
+    data = {key: model.wv[key].tolist() for key in model.wv.key_to_index}
     # Save to JSON file
     with open(os.path.join(args.output, args.model_file_name), "w") as f:
         json.dump(data, f, indent=2)

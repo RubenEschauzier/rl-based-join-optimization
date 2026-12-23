@@ -24,6 +24,14 @@ def _section(*keys):
     return lambda cfg: {k: cfg.get(k) for k in keys}
 
 
+def _export_inputs(cfg):
+    """The gnce section without its rdf2vec settings: they only change the embeddings, not the export."""
+    g = cfg.get("gnce")
+    if isinstance(g, dict) and "rdf2vec" in g:
+        g = {k: v for k, v in g.items() if k != "rdf2vec"} or None   # only rdf2vec: as without a gnce section
+    return {"gnce": g}
+
+
 def build_registry():
     """The step graph. Step bodies are filled in by the build stages of PIPELINE_SPEC section 12."""
     r = Registry()
@@ -46,7 +54,7 @@ def build_registry():
     # gnce: official code, two variants (src/pipeline/methods/gnce.py)
     add(Step("gnce_setup", gnce.run_setup, method="gnce", check=gnce.check_setup, inputs=gnce.setup_inputs))
     add(Step("gnce_export", gnce.run_export, needs=("labels", "external_test"), method="gnce",
-             check=gnce.check_export, inputs=_section("gnce")))
+             check=gnce.check_export, inputs=_export_inputs))
     add(Step("gnce_rdf2vec", gnce.run_rdf2vec, needs=("gnce_setup", "gnce_export"), method="gnce",
              check=gnce.check_rdf2vec, inputs=lambda cfg: {"graph": cfg["graph"], "gnce": cfg.get("gnce")}))
     add(Step("gnce_embeddings", gnce.run_embeddings, needs=("gnce_export", "gnce_rdf2vec"), method="gnce"))
