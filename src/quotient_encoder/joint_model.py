@@ -15,7 +15,9 @@ values in X = the intersection of their neighbour sets N_f(c). Its node embeddin
 [log1p |X|, log1p |X & hubs|, 1] ("exact", an oracle that reads the data graph) or [0, log1p |X & hubs|, 1] ("hub":
 what the constants' hub signatures give, hubs = total degree > hub_threshold).
 
-forward(batch, tables=...) uses materialised H_V / H_R instead of the encoder (planning-time path).
+forward(batch, tables=...) uses materialised H_V / H_R instead of the encoder (planning-time path). With
+tables["moments"], a function (entities, features) -> [n, 6] log1p moments, the edge readout uses it instead of the
+encoder's rows.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from torch import nn
 
 from src.models.model_layers.dual_stream_triple_edge_transformer import DualStreamTripleEdgeTransformer
 from src.quotient_encoder.build import INCIDENCE_MOMENTS
+from src.quotient_encoder.model import predicate_pairs
 
 
 def pattern_pairs(edge_index, edge_attr, edge_pred_id, node_entity_id, n_predicates):
@@ -110,12 +113,11 @@ class JointQuotientEstimator(nn.Module):
             self.qc_object = nn.Linear(INCIDENCE_MOMENTS, d)
         self.pair_layer = None
         if use_pair_stats:
-            stats = np.load(Path(pred_pairs_path))["stats"]
-            self.register_buffer("pred_pairs", torch.as_tensor(stats), persistent=False)
+            self.pred_pairs = predicate_pairs(Path(pred_pairs_path))
             layers = [m for m in decoder.modules() if isinstance(m, DualStreamTripleEdgeTransformer)]
-            if len(layers) != 1 or layers[0].pair_stat_dim != stats.shape[-1]:
+            if len(layers) != 1 or layers[0].pair_stat_dim != self.pred_pairs.width:
                 raise ValueError(f"use_pair_stats needs one DualStreamTripleEdgeTransformer with pair_stat_dim "
-                                 f"{stats.shape[-1]}")
+                                 f"{self.pred_pairs.width}")
             self.pair_layer = layers[0]
 
     def embeddings(self, batch, tables=None):
@@ -124,7 +126,10 @@ class JointQuotientEstimator(nn.Module):
         ids = batch.node_entity_id
         valid = ids >= 0
         uniq, inverse = torch.unique(ids[valid], return_inverse=True)
-        rows = self.encoder.batch_rows(batch, uniq) if (tables is None or self.use_qc_edge) else None
+        stored_moments = tables.get("moments") if tables is not None else None
+        rows = None
+        if tables is None or (self.use_qc_edge and stored_moments is None):
+            rows = self.encoder.batch_rows(batch, uniq)
         if tables is None:
             H_S, H_R = self.encoder.encode_quotient()
             H_V = self.encoder.encode_batch(batch, uniq, H_S, H_R, rows)
@@ -149,7 +154,10 @@ class JointQuotientEstimator(nn.Module):
             for end, offset, proj in ((subject, 0, self.qc_subject), (obj, P, self.qc_object)):
                 has = (local[end] >= 0) & (p >= 0)
                 if has.any():
-                    m = self.encoder.qc_moments(rows, local[end][has], p[has] + offset)
+                    if stored_moments is not None:
+                        m = stored_moments(ids[end][has], p[has] + offset)
+                    else:
+                        m = self.encoder.qc_moments(rows, local[end][has], p[has] + offset)
                     edge_emb[has] = edge_emb[has] + proj(m)
         return node_emb, edge_emb
 
@@ -185,7 +193,7 @@ class JointQuotientEstimator(nn.Module):
         if self.use_pair_stats:
             pa, pb, f1, f2 = pattern_pairs(batch.edge_index, batch.edge_attr, batch.edge_pred_id,
                                            batch.node_entity_id, self.encoder.n_predicates)
-            self.pair_layer.set_pair_context(torch.stack([pa, pb]), self.pred_pairs[f1, f2])
+            self.pair_layer.set_pair_context(torch.stack([pa, pb]), self.pred_pairs(f1, f2))
         return self.decoder(x, batch.edge_index, edge_attr, batch.batch)
 
     def state_dicts(self):

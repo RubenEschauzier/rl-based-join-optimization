@@ -37,7 +37,7 @@ class LocalInputs(TensorFields):
     mom: torch.Tensor             # [R, 6]
     centre: torch.Tensor          # [B] expanded index
     centre_edge: torch.Tensor     # [C] edge index
-    centre_edge_to: torch.Tensor  # [C] graph index
+    centre_edge_to: torch.Tensor  # [C] centre index
     centre_edge_from: torch.Tensor  # [C] state index
     summary_block: torch.Tensor   # [Q] own block
     row_to: torch.Tensor          # [H] summary index
@@ -80,7 +80,7 @@ def local_inputs(g: GraphView, batch: LocalGraphBatch, block, hubs: BlockRows, r
         edge_x=log1p(np.stack([batch.edge_df, batch.edge_drev], axis=1)),
         mom_to=index(state[batch.mom_node]), mom_feat=index(batch.mom_feat), mom=log1p(batch.mom),
         centre=index(state[batch.centre]), centre_edge=index(centre_edge),
-        centre_edge_to=index(batch.node_graph[batch.edge_src[centre_edge]]),
+        centre_edge_to=index(np.searchsorted(batch.centre, batch.edge_src[centre_edge])),
         centre_edge_from=index(state[batch.edge_dst[centre_edge]]),
         summary_block=index(block[np.concatenate([hub_ids, collapsed_ids])]),
         row_to=index(row_to), row_feat=index(row_feat), row_block=index(row_block), row_mom=log1p(row_mom),

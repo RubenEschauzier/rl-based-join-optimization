@@ -49,11 +49,13 @@ def centres_of(g: GraphView, D):
     return np.flatnonzero(~g.is_literal & ~hub_mask(g, D))
 
 
-def local_graph_sizes(g: GraphView, D, chunk_edges=20_000_000):
-    """Upper bound on the local graph edges of every entity: a neighbour counts once per edge that reaches it."""
-    sizes = g.deg.copy()
-    for a, b in edge_chunks(g.deg, chunk_edges):
-        pos, _, v = edges_at(g, np.arange(a, b))
+def local_graph_sizes(g: GraphView, D, entities=None, chunk_edges=20_000_000):
+    """Upper bound on the local graph edges of the entities (default all): a neighbour counts once per edge that
+    reaches it."""
+    entities = np.arange(g.n_entities) if entities is None else np.asarray(entities)
+    sizes = g.deg[entities].copy()
+    for a, b in edge_chunks(g.deg[entities], chunk_edges):
+        pos, _, v = edges_at(g, entities[a:b])
         sizes[a:b] += _light_mass(pos, g.deg[v], D, b - a)
     return sizes
 
@@ -69,21 +71,26 @@ def entity_moments(g: GraphView, entities, chunk_edges=10_000_000):
     return tuple(np.concatenate(column) for column in zip(*parts))
 
 
-def extract_local_graphs(g: GraphView, centres, D, n_max=None):
+def extract_local_graphs(g: GraphView, centres, D, n_max=None, shared=False):
     """The local graphs of the given centres at hub threshold D.
 
     n_max (training only) collapses the heaviest light neighbours of any graph with more than n_max edges.
+    shared (indexing) gives the union of the local graphs, in which a node that several of them contain is expanded
+    once. The centres' outputs are the same, because no input depends on the centre.
     """
     centres = np.asarray(centres, dtype=np.int64)
     if (g.deg[centres] > D).any() or g.is_literal[centres].any():
         raise ValueError("centres must be non-literal entities with deg <= D")
+    if shared and (n_max is not None or (np.diff(centres) <= 0).any()):
+        raise ValueError("a shared graph needs sorted distinct centres and no n_max")
     B, n = len(centres), g.n_entities
 
     # A node is identified by the key graph * n + entity.
-    centre_key = np.arange(B) * n + centres
+    graph = np.zeros(B, dtype=np.int64) if shared else np.arange(B)
+    centre_key = graph * n + centres
     pos, _, v = edges_at(g, centres)
     mass_bound = g.deg[centres] + _light_mass(pos, g.deg[v], D, B)
-    nb_key = np.setdiff1d(pos * n + v, centre_key)
+    nb_key = np.setdiff1d(graph[pos] * n + v, centre_key)
     nb_graph, nb_id = np.divmod(nb_key, n)
     nb_deg = g.deg[nb_id]
     nb_role = np.where(nb_deg <= D, LIGHT, HUB).astype(np.int8)

@@ -34,8 +34,9 @@ from src.datastructures.subquery_training import (EXACT, EpochSampler, LEFT, SUB
                                                   subquery_metrics)
 from src.local_encoder.entities import LocalGraphCollate
 from src.local_encoder.graph import open_graph
-from src.local_encoder.hub_rows import R_MAX, hub_rows
+from src.local_encoder.hub_rows import R_MAX, BlockRows, hub_rows
 from src.local_encoder.model import LocalHubEncoder
+from src.local_encoder.validation import ConstantTables
 from src.models.model_instantiator import ModelFactory
 from src.quotient_encoder.data import GraphDictionary, NumericTerms, QuotientExamples
 from src.quotient_encoder.joint_model import JointQuotientEstimator
@@ -47,6 +48,9 @@ from src.utils.training_utils.utils import q_error_fn
 FIELDS = [("train_loss", "min"), ("val_loss", "min"), ("val_mean_q_error", "min"), ("val_median_q_error", "min"),
           ("val_p90_q_error", "min"), ("val_p95_q_error", "min"), ("val_p99_q_error", "min"),
           ("epoch_seconds", "none")] + SUBQUERY_FIELDS
+
+
+BLOCK_FILES = ("entity_super.npy", "quotient_graph.npz")      # the files with the block of every entity
 
 
 def cardinality(outputs):
@@ -85,18 +89,26 @@ def build_model(cfg, device):
     return model
 
 
-def build_collates(cfg, encoder):
-    """(training, validation) collate functions; with encoder.local they also extract the local graphs."""
+def build_inputs(cfg, encoder, val_entities):
+    """The training collate function, and the ConstantTables of the validation constants. Without encoder.local,
+    Batch.from_data_list and None: the encoder reads its own rows."""
     local = cfg["encoder"].get("local")
     if local is None:
-        return Batch.from_data_list, Batch.from_data_list
-    g, block, r_max = open_graph(local["graph"]), encoder.entity_super.cpu().numpy(), local.get("r_max", R_MAX)
+        return Batch.from_data_list, None
+    g, block, r_max = open_graph(local["graph"]), encoder.entity_blocks, local.get("r_max", R_MAX)
     if g.n_entities != encoder.n_entities:
         raise ValueError(f"{local['graph']} and the quotient index have different entities")
     low, high = local["D_train"]
-    hubs = hub_rows(g, min(low, local["D_eval"]), block, r_max)
+    # hub_rows: a file of local_encoder.build_index, whose --D-min and --r-max must fit D_train, D_eval and r_max
+    hubs = (BlockRows.load(local["hub_rows"]) if local.get("hub_rows")
+            else hub_rows(g, min(low, local["D_eval"]), block, r_max))
     train = LocalGraphCollate(g, block, hubs, (low, high), local.get("n_max"), local.get("max_subjects"), r_max)
-    return train, LocalGraphCollate(g, block, hubs, (local["D_eval"],) * 2, r_max=r_max)
+    # val_graphs: a directory for the validation constants' local graphs, one per index and split
+    sources = [local["graph"], *([local["hub_rows"]] if local.get("hub_rows") else []),
+               *(p for p in sorted(Path(cfg["index"]["directory"]).iterdir()) if p.name in BLOCK_FILES)]
+    constants = ConstantTables(g, val_entities, local["D_eval"], block, hubs, r_max,
+                               local.get("val_workers", cfg["training"]["num_workers"]), directory=local.get("val_graphs"), sources=sources)
+    return train, constants
 
 
 def graph_terms(cfg, encoder):
@@ -107,12 +119,12 @@ def graph_terms(cfg, encoder):
 
 
 @torch.no_grad()
-def full_query_metrics(model, loader, device):
+def full_query_metrics(model, loader, device, tables=None):
     model.eval()
     preds, ys = [], []
     for batch in loader:
         batch = batch.to(device)
-        preds.append(cardinality(model(batch)).cpu())
+        preds.append(cardinality(model(batch, tables=tables)).cpu())
         ys.append(batch.y.view(-1).cpu())
     p, y = torch.cat(preds), torch.cat(ys)
     censor = torch.where(y == 0, torch.full_like(y, LEFT, dtype=torch.long), torch.full_like(y, EXACT, dtype=torch.long))
@@ -183,16 +195,16 @@ def main():
         val_dataset = val_dataset[:max(args.max_train // 5, 50)]
     ids = dict(terms=graph_terms(cfg, model.encoder))
     examples = QuotientExamples(train_dataset, data["subquery_labels_train"], censored=True, **ids)
-    collate_train, collate_val = build_collates(cfg, model.encoder)
     # one example set over the validation split: full queries first, then the sub-queries (the same
     # 20k-sub-query sample as E8f, which drew it from the sub-queries alone with the same seed)
     val_examples = QuotientExamples(val_dataset, data["subquery_labels_val"], include_full=True, censored=True, **ids)
     n_full = val_examples.n_full
     keep = np.random.default_rng(0).permutation(val_examples.n_sub)[:tr["subquery_val_examples"]] + n_full
+    collate_train, val_constants = build_inputs(cfg, model.encoder, val_examples.node_ids[val_examples.node_ids >= 0])
     full_val = DataLoader(torch.utils.data.Subset(val_examples, list(range(n_full))), batch_size=256,
-                          collate_fn=collate_val)
+                          collate_fn=Batch.from_data_list)
     sub_val = DataLoader(torch.utils.data.Subset(val_examples, keep.tolist()), batch_size=512,
-                         collate_fn=collate_val)
+                         collate_fn=Batch.from_data_list)
     print(f"[qf] train {examples.n_full:,} full + {examples.n_sub:,} sub-queries "
           f"({tr['subquery_fraction']:.0%} per epoch); val {n_full:,} full + {len(keep):,} sub-queries "
           f"({time.perf_counter() - start:.0f}s)", flush=True)
@@ -246,8 +258,11 @@ def main():
                 print(f"[qf] epoch {epoch} step {step} loss {np.mean(losses[-1000:]):.4f} "
                       f"({time.perf_counter() - t0:.0f}s)", flush=True)
         values = {"train_loss": float(np.mean(losses))}
-        values.update(full_query_metrics(model, full_val, device))
-        values.update(subquery_metrics(model, sub_val, device, lambda m, b: cardinality(m(b.clone().to(device)))))
+        tables = val_constants.tables(model.encoder) if val_constants is not None else None
+        values.update(full_query_metrics(model, full_val, device, tables))
+        values.update(subquery_metrics(model, sub_val, device,
+                                       lambda m, b: cardinality(m(b.clone().to(device), tables=tables))))
+        del tables
         values["epoch_seconds"] = time.perf_counter() - t0
         scheduler.step(values["val_loss"])
         summary.update(values, epoch)
