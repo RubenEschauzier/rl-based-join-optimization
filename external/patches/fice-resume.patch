@@ -1,0 +1,128 @@
+diff --git a/scripts/train.py b/scripts/train.py
+index e496148..db2c02a 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -1,6 +1,8 @@
+ # Standard library imports
+ import json
+ import logging
++import os
++import random
+ import subprocess
+ import yaml
+ from dataclasses import dataclass
+@@ -14,6 +16,7 @@ import time
+ 
+ # Third-party imports
+ import matplotlib
++import numpy as np
+ import torch
+ import torch.nn.functional as F
+ import wandb
+@@ -103,7 +106,9 @@ def sample_connected_subgraph(data, num_hops=3, max_nodes=500):
+ def setup_directories(config):
+     """Setup project directories, timestamps, and logging."""
+ 
+-    run_dir = setup_run_dir(config)
++    run_dir = resumable_run_dir(config) if config.resume else None
++    if run_dir is None:
++        run_dir = setup_run_dir(config)
+ 
+     log_dir = run_dir / "logs/"
+     log_dir.mkdir(parents=True, exist_ok=True)
+@@ -114,6 +119,48 @@ def setup_directories(config):
+     return run_dir, log_dir, checkpoint_dir
+ 
+ 
++LAST_CHECKPOINT = "last.pt"
++
++
++def resumable_run_dir(config):
++    """The newest run_* under output_dir with a checkpoints/last.pt and no final_model.pt (an unfinished run)."""
++    runs = sorted(p for p in Path(config.output_dir).glob("run_*")
++                  if (p / "checkpoints" / LAST_CHECKPOINT).exists()
++                  and not (p / "checkpoints" / "final_model.pt").exists())
++    return runs[-1] if runs else None
++
++
++def save_last(state):
++    """All an interrupted run needs to go on after this epoch, written over the previous one atomically."""
++    ctx, mc = state.training_context, state.model_components
++    path = ctx.checkpoint_dir / LAST_CHECKPOINT
++    tmp = path.with_suffix(".tmp")
++    torch.save({
++        "epoch": ctx.current_epoch,
++        "model_state_dict": mc.model.state_dict(),
++        "optimizer_state_dict": mc.optimizer.state_dict() if mc.optimizer is not None else None,
++        "scheduler_state_dict": mc.scheduler.state_dict() if mc.scheduler is not None else None,
++        "best_test_loss": state.best_test_loss,
++        "history": state.metric_logger.history,
++        "rng": {"torch": torch.get_rng_state(),
++                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
++                "numpy": np.random.get_state(), "python": random.getstate()},
++    }, tmp)
++    os.replace(tmp, path)
++
++
++def restore_last(state, last):
++    state.best_test_loss = last["best_test_loss"]
++    state.metric_logger.history = last["history"]
++    state.training_context.current_epoch = last["epoch"] + 1
++    rng = last["rng"]
++    torch.set_rng_state(rng["torch"])
++    if rng["cuda"] is not None and torch.cuda.is_available():
++        torch.cuda.set_rng_state_all(rng["cuda"])
++    np.random.set_state(rng["numpy"])
++    random.setstate(rng["python"])
++
++
+ def initialize_model_components(context: TrainingContext, total_training_steps: int, model_state_dict: dict = None, optimizer_state_dict: dict = None, scheduler_state_dict: dict = None) -> ModelComponents:
+     """Initialize the FICE model and optimizer."""
+     config = context.config
+@@ -892,6 +939,9 @@ def train_model(
+             save_checkpoint(state, checkpoint_path)
+             logger.info(f"Checkpoint saved: {checkpoint_path}")
+ 
++        if state.training_context.config.resume:
++            save_last(state)
++
+     logger.info("Training completed!")
+     
+     history = state.metric_logger.history
+@@ -1135,6 +1185,14 @@ def main():
+         })
+ 
+ 
++    last = None
++    if config.resume and (checkpoint_dir / LAST_CHECKPOINT).exists():
++        last = torch.load(checkpoint_dir / LAST_CHECKPOINT, map_location="cpu", weights_only=False)
++        model_state_dict = last["model_state_dict"]
++        optimizer_state_dict = last["optimizer_state_dict"]
++        scheduler_state_dict = last["scheduler_state_dict"]
++        logger.info(f"Resuming {run_dir} after epoch {last['epoch']}")
++
+     # Initialize model and optimizer
+     logger.info("Initializing model...")
+     model_components = initialize_model_components(
+@@ -1190,6 +1248,9 @@ def main():
+         data_components=data_component,
+     )
+ 
++    if last is not None:
++        restore_last(state, last)
++
+     # Train the model
+     training_results = train_model(state)
+ 
+diff --git a/scripts/utils/config.py b/scripts/utils/config.py
+index 60de95f..df67a96 100644
+--- a/scripts/utils/config.py
++++ b/scripts/utils/config.py
+@@ -52,6 +52,7 @@ class Config(BaseSettings):
+     train_ratio: float = 0.8  # Ratio of data used for training
+     output_dir: str = "output/"  # Directory for output files
+     save_every: int = 5  # Save checkpoint every N epochs
++    resume: bool = False  # continue the newest unfinished run under output_dir from its checkpoints/last.pt
+     save_metrics_every: int = 1  # Save metrics CSV files every N epochs
+     eval_every: int = 1  # Evaluate model every N epochs
+     seed: int = 42  # Random seed for reproducibility

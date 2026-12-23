@@ -18,6 +18,10 @@ Patches:
   (VW, 2026-12-11). The patch writes the CSC their sampler builds, and their edge_attr, once to disk from the triples
   and memory-maps it; graph, maps and factor graph are loaded once per name. The sampler is theirs (same pyg_lib
   call), so the sampled subgraphs are bit-identical (test_streaming_factor_graph_matches_theirs). Only memory changes.
+- fice-resume.patch (both, only with fice.train.resume): their --checkpoint restarts at epoch 1 in a new run dir. With
+  it, each epoch writes checkpoints/last.pt (model, optimizer, scheduler, epoch, best loss, metric history, RNG) and
+  a rerun continues the newest unfinished run (no final_model.pt) after its last epoch: chained HPC jobs under a
+  72 h walltime (WDBench, decided 2026-12-23). Off by default, so YAGO's finished runs keep their inputs.
 - fice-censored-loss.patch (fice_censored): a query flagged `"censored": true` has a lower bound as y; its smooth L1
   is 0 when the prediction is at or above the bound, and ranking pairs whose smaller item is censored are left out.
 Zero counts need no patch: FICE's target is log1p(y), so y = 0 is the target 0 (decided 2026-12-10).
@@ -101,6 +105,10 @@ DEFAULTS = {
 }
 
 
+def variant_patches(s, variant):
+    return VARIANTS[variant] + (["fice-resume.patch"] if s["train"].get("resume") else [])
+
+
 def settings(cfg):
     s = method_config(cfg, "fice", DEFAULTS)
     unknown = [v for v in s["variants"] if v not in VARIANTS]
@@ -154,7 +162,7 @@ def _digest(path):
 def setup_inputs(cfg):
     s = settings(cfg)
     return {"variants": s["variants"], "env": s["env"], "sync_env": s["sync_env"], "lock": _digest(LOCK / "uv.lock"),
-            "patches": {p: _digest(PATCHES / p) for v in s["variants"] for p in VARIANTS[v]}}
+            "patches": {p: _digest(PATCHES / p) for v in s["variants"] for p in variant_patches(s, v)}}
 
 
 def graph_inputs(cfg):
@@ -222,8 +230,9 @@ def write_pipeline_datasets(cfg):
 
 def run_setup(ctx):
     ensure_env(ctx.cfg, run=ctx.run_cmd, log=ctx.log)
-    for variant in settings(ctx.cfg)["variants"]:
-        make_code_copy(code_dir(ctx.root, variant), VARIANTS[variant], data_dir(ctx.root), log=ctx.log)
+    s = settings(ctx.cfg)
+    for variant in s["variants"]:
+        make_code_copy(code_dir(ctx.root, variant), variant_patches(s, variant), data_dir(ctx.root), log=ctx.log)
     write_pipeline_datasets(ctx.cfg)
 
 
@@ -529,6 +538,8 @@ def write_train_config(cfg, variant, out_path, overrides=None, num_queries=(-1, 
                                                ("val", "validation", num_queries[1]))]
     config.update({"output_dir": str(method_dir(root) / "runs" / variant), "epochs": t["epochs"],
                    "device": t["device"], "seed": t["seed"], "wandb": False, "ranking_loss": bool(ranking)})
+    if t.get("resume"):
+        config["resume"] = True
     config.update(t.get("overrides") or {})
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -566,14 +577,23 @@ def train_inputs(cfg):
 def run_summary(run_dir):
     """Epoch losses and the best validation loss from their logs (their metric CSVs differ by version)."""
     text = "\n".join(p.read_text(errors="replace") for p in sorted((Path(run_dir) / "logs").glob("*.log")))
-    epochs = [{"epoch": int(m.group(1)), "train_loss": float(m.group(3)), "val_loss": float(m.group(4))}
-              for m in EPOCH_LINE.finditer(text)]
+    by_epoch = {int(m.group(1)): {"epoch": int(m.group(1)), "train_loss": float(m.group(3)),
+                                  "val_loss": float(m.group(4))}
+                for m in EPOCH_LINE.finditer(text)}   # a resumed run logs an epoch again if it died before last.pt
+    epochs = [by_epoch[e] for e in sorted(by_epoch)]
     best = [float(m.group(1)) for m in BEST_LINE.finditer(text)]
     out = {"epochs": len(epochs), "best_val_loss": min(best) if best else None}
     if epochs:
         b = min(epochs, key=lambda e: e["val_loss"])
         out.update(best_epoch=b["epoch"], val=b, last=epochs[-1])
     return out
+
+
+def resumable_run(out):
+    """What fice-resume.patch continues: the newest run_* with checkpoints/last.pt and no final_model.pt."""
+    runs = sorted(p for p in run_dirs(out, "run_*")
+                  if (p / "checkpoints" / "last.pt").exists() and not (p / "checkpoints" / "final_model.pt").exists())
+    return runs[-1] if runs else None
 
 
 def best_checkpoint(run_dir):
@@ -596,9 +616,12 @@ def make_train_run(variant):
         t = settings(ctx.cfg)["train"]
         out = runs_dir(ctx.root, variant)
         config = write_train_config(ctx.cfg, variant, out / "train_config.yaml", num_queries=tuple(t["num_queries"]))
+        resumed = resumable_run(out) if t.get("resume") else None
+        if resumed is not None:
+            ctx.log(f"resuming {resumed}")
         before = run_dirs(out, "run_*")
         run_train(ctx.cfg, variant, config, run=ctx.run_cmd)
-        run_dir = new_run_dir(out, before, "run_*")
+        run_dir = resumed or new_run_dir(out, before, "run_*")
         summary = run_summary(run_dir)
         entry = record_trained(ctx.root, "fice", variant, {
             "run_dir": str(run_dir), "checkpoint": str(best_checkpoint(run_dir)),

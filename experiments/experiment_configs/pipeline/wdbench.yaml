@@ -55,3 +55,8 @@ stats:                                             # P2860 (252M triples) needs 
 
 methods: [ours, gnce, fice, qlever]
 timeout_s: 60
+
+fice:
+  train:
+    epochs: 35        # as ours on WDBench; 100 would take weeks (2026-12-23)
+    resume: true      # fice-resume.patch: chained 72 h HPC jobs continue the unfinished run

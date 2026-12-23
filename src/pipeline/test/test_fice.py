@@ -117,11 +117,11 @@ def test_train_config(tmp_path):
     assert {d["dataset"] for d in c["data"]} == {"toy_kg"}
 
 
-def _in_env(code, script, tmp_path):
+def _in_env(code, script, tmp_path, env=None):
     path = tmp_path / "check.py"
     path.write_text(textwrap.dedent(script))
     proc = subprocess.run([str(ENV_PYTHON), str(path)], cwd=code,
-                          env={"PYTHONPATH": f"{code}:{code / 'scripts'}", "WANDB_MODE": "disabled"},
+                          env={"PYTHONPATH": f"{code}:{code / 'scripts'}", "WANDB_MODE": "disabled", **(env or {})},
                           capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return proc.stdout
@@ -303,3 +303,59 @@ def test_sync_env_false_uses_env_as_is(tmp_path):
     (env / "bin" / "python").touch()
     assert fice.ensure_env(cfg, run=calls.append, log=lambda m: None) == env
     assert calls == []
+
+
+@needs_env
+def test_resume_continues_the_unfinished_run(tmp_path, monkeypatch):
+    """fice-resume.patch: a run stopped after epoch 2 continues in its own run dir at epoch 3, and its losses are
+    those of an uninterrupted run."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")   # their device check fails on "cpu" with a GPU present
+    root = toy_root(tmp_path)
+    # their preprocess_data cuts the last query at num_queries -1: two validation queries leave one
+    (root / "splits" / "dataset_val" / "raw" / "statistics_based_path.json").write_text(
+        json.dumps([_record(Q2, 3), _record(Q1, 7)]))
+    nt = tmp_path / "toy.nt"
+    nt.write_text("".join(f"{s} {p} {o} .\n" for s, p, o in TOY_NT))
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text(yaml.safe_dump({"dataset": "Toy", "root": str(root), "graph": {"nt": str(nt)},
+                                        "fice": {"train": {"epochs": 3, "device": "cpu", "batch_size": 1, "resume": True}}}))
+    cfg = load_config(cfg_path)
+    assert "fice-resume.patch" in fice.variant_patches(fice.settings(cfg), "fice_drop")
+    fice.export(root, "Toy", ["fice_drop"], log=lambda m: None)
+    fice.write_pipeline_datasets(cfg)
+    fice.link_graph(cfg)
+    code = fice.make_code_copy(fice.code_dir(root, "fice_drop"), fice.variant_patches(fice.settings(cfg), "fice_drop"),
+                               fice.data_dir(root), log=lambda m: None)
+    out = fice.runs_dir(root, "fice_drop")
+    config = fice.write_train_config(cfg, "fice_drop", out / "train_config.yaml")
+    assert yaml.safe_load(config.read_text())["resume"] is True
+
+    # stopped after epoch 2, as a walltime kill would leave it
+    _in_env(code, f"""
+        import sys
+        sys.argv = ["train.py", "--config", {str(config)!r}]
+        import train
+        save_last = train.save_last
+        def stop(state):
+            save_last(state)
+            if state.training_context.current_epoch == 2:
+                sys.exit(0)
+        train.save_last = stop
+        train.main()
+    """, tmp_path, env={"CUDA_VISIBLE_DEVICES": ""})
+    (stopped,) = fice.run_dirs(out, "run_*")
+    assert fice.resumable_run(out) == stopped and fice.run_summary(stopped)["epochs"] == 2
+
+    fice.run_train(cfg, "fice_drop", config)
+    assert fice.run_dirs(out, "run_*") == {stopped} and fice.resumable_run(out) is None
+    assert (stopped / "checkpoints" / "final_model.pt").exists()
+    resumed = fice.run_summary(stopped)
+    assert "Resuming" in "".join(p.read_text() for p in (stopped / "logs").glob("*.log"))
+
+    stopped.rename(tmp_path / "resumed_run")
+    fice.run_train(cfg, "fice_drop", config)
+    (straight,) = fice.run_dirs(out, "run_*")
+    whole = fice.run_summary(straight)
+    assert resumed["epochs"] == whole["epochs"] == 3
+    assert resumed["last"] == pytest.approx(whole["last"], rel=1e-5)
+    assert resumed["best_val_loss"] == pytest.approx(whole["best_val_loss"], rel=1e-5)
