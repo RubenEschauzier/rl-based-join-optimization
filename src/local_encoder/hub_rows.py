@@ -7,6 +7,7 @@ import numpy as np
 
 from src.local_encoder.graph import GraphView, edge_chunks, edges_at, feature_degree, ranges
 from src.local_encoder.local_graph import group_moments, hub_mask
+from src.local_encoder.passes import log, over_nodes
 
 OTHER = -1      # block of the row that merges a feature's smaller blocks
 R_MAX = 4096
@@ -41,7 +42,7 @@ class BlockRows:
 def block_rows(g: GraphView, entities, block, r_max=R_MAX, chunk_edges=20_000_000):
     """The rows of the given entities: the r_max largest by count, the rest merged per feature into an OTHER row."""
     entities = np.unique(entities)
-    n_blocks = int(block.max()) + 1
+    n_blocks = int(np.max(block)) + 1
     counts = np.zeros(len(entities), dtype=np.int64)
     parts = [(np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, 6), np.float32))]
     for a, b in edge_chunks(g.deg[entities], chunk_edges):
@@ -61,6 +62,23 @@ def block_rows(g: GraphView, entities, block, r_max=R_MAX, chunk_edges=20_000_00
 def hub_rows(g: GraphView, D, block, r_max=R_MAX):
     """The rows of all hubs at threshold D; they also serve every larger threshold."""
     return block_rows(g, np.flatnonzero(hub_mask(g, D)), block, r_max)
+
+
+def _hub_rows(g, hubs, block, r_max, _, a, b):
+    rows = block_rows(g, hubs[a:b], block, r_max)
+    return np.diff(rows.ptr), rows.feat, rows.block, rows.moments
+
+
+def write_hub_rows(g: GraphView, D, block, path, workers, r_max=R_MAX, **chunk):
+    """hub_rows, computed in parallel and saved."""
+    hubs = np.flatnonzero(hub_mask(g, D))
+    parts = sorted(over_nodes(_hub_rows, (g, hubs, block, r_max), g.deg[hubs], workers, **chunk), key=lambda p: p[0])
+    empty = np.zeros(0, np.int64), np.zeros(0, np.int32), np.zeros(0, np.int32), np.zeros((0, 6), np.float32)
+    counts, *columns = (np.concatenate(c) for c in zip(empty, *(part for _, part in parts)))
+    rows = BlockRows(hubs, np.concatenate([[0], np.cumsum(counts)]), *columns)
+    rows.save(path)
+    log(f"{len(hubs):,} hubs at D = {D}, {len(rows.feat):,} rows")
+    return rows
 
 
 def _cap(owner, feat, block, moments, r_max):

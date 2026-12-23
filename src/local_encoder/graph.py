@@ -21,6 +21,7 @@ class GraphView:
     is_literal: np.ndarray
     deg: np.ndarray
     n_predicates: int
+    predicate_iris: np.ndarray = None
 
     @property
     def n_entities(self):
@@ -40,7 +41,7 @@ class GraphView:
         # Only graphs loaded from a graph/ directory have literal flags.
         literal = np.zeros(len(deg), dtype=bool) if graph.is_literal is None else np.asarray(graph.is_literal, bool)
         return cls(graph.out_ptr, graph.out_p, graph.out_o, graph.in_ptr, graph.in_p, graph.in_s,
-                   literal, deg, int(graph.n_predicates))
+                   literal, deg, int(graph.n_predicates), graph.predicate_iris)
 
 
 def open_graph(path):
