@@ -59,7 +59,7 @@ SINGLE_RUN = {"cset", "sumrdf", "bsk"}
 DEFAULTS = {
     "home": "external/envs/gcare",       # code copy (src/) and build (build/), per machine
     "cmake": ["uvx", "--from", "cmake>=3.5,<5", "cmake"],
-    "estimators": ["cset", "sumrdf", "impr", "wj", "jsub"],
+    "estimators": ["cset", "sumrdf", "wj", "jsub"],   # impr: no estimate (-1) at 5+ patterns, most of our queries
     "type_predicate": None,              # rdf:type of the dataset (G2)
     "ratio": "0.03",                     # a string: G-CARE names summary files with it as given
     "reps": 30,
@@ -301,7 +301,8 @@ def write_graph(graph, type_pid, out_txt, chunk=1 << 20, log=print):
 class QueryConverter:
     """Our queries in G-CARE's query format, as GNCE's transform_query (GCARE_SPEC section 3), with one label per
     query vertex: G-CARE's parser reads `v <id> <label> <dvid>` and nothing more (GNCE writes every type, so a vertex
-    with two type constraints had its second class read as a bound data vertex)."""
+    with two type constraints had its second class read as a bound data vertex). Unlike GNCE, a bound vertex gets no
+    label: with one, WanderJoin never completes a walk (estimate 0 on queries with 204 and 94 matches)."""
 
     def __init__(self, graph, classes, type_pid):
         import numpy as np
@@ -350,7 +351,9 @@ class QueryConverter:
                 return None, "unknown_predicate"
             pid = self.pred[p]
             edges.append((vertex[s], vertex[o], pid))
-            if pid == self.type_pid and not o.startswith("?") and s not in label:
+            # label only free vertices: G-CARE's WanderJoin returns 0 for a bound vertex with a label (G2 test),
+            # and the type edge already constrains it
+            if pid == self.type_pid and not o.startswith("?") and s.startswith("?") and s not in label:
                 e = self.entity(o)
                 cls = None if e is None else self.label(e)
                 if cls is not None:
@@ -376,6 +379,10 @@ def split_pattern(pattern):
     return tuple(terms)
 
 
+def _count(y):
+    return int(float(y))
+
+
 def export_split(converter, records, labels, out_dir, shard_size=10000):
     """One G-CARE query file per full query and per counted sub-query (not imputed: no truth), under
     out_dir/<shard>/<query idx>_<mask>.txt. Masks are over the labels' `triple_patterns` (the full query: all bits).
@@ -389,10 +396,11 @@ def export_split(converter, records, labels, out_dir, shard_size=10000):
         entry = labels.get(rec["query"])
         patterns = entry["triple_patterns"] if entry else [" ".join(t[:3]) for t in rec["triples"]]
         full = (1 << len(patterns)) - 1
-        counted = {full: rec["y"]}
+        counted = {full: _count(rec["y"])}                 # split records keep y as a string
         if entry:
-            imputed = set(entry.get("imputed", []))
-            counted.update({int(m): y for m, y in entry["counts"].items() if m not in imputed and int(m) != full})
+            imputed = {str(m) for m in entry.get("imputed", [])}
+            counted.update({int(m): _count(y) for m, y in entry["counts"].items()
+                            if str(m) not in imputed and int(m) != full})
         items.append((qi, rec["query"], [split_pattern(p) for p in patterns], counted))
     converter.prepare({t for _, _, pats, _ in items for pat in pats for t in pat if not t.startswith("?")})
     skipped, n, index = {}, 0, []
