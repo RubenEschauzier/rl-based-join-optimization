@@ -16,13 +16,19 @@ pyrdf2vec checks the endpoint with a HEAD request that QLever answers with 405. 
 - a root without walks (no triple in the graph) gets a fixed random vector, as their code gives a missing
   predicate; theirs would raise KeyError in training. Counted in rdf2vec/streaming_report.json.
   -> methods/gnce/rdf2vec/<dataset>/<dataset>_embeddings.json, {key: {"embedding", "occurence"}}, keys as GNCE looks
-     them up: an IRI without <>, a literal as written in the query.
+     them up: the term with every < and > removed (a typed literal's datatype IRI too).
+
+Deployed GNCE (`gnce.rdf2vec.inductive`, E4b, decided 2026-12-23): their pipeline walks from the constants of every
+split, test included. Deployed, only the training queries are known: `subset` keeps the walks that start at a
+training constant, Word2Vec is fit on those alone, and `convert` runs over all roots as above, so a constant outside
+that vocabulary gets the fixed random vector.
 
 Runs as a plain script (no package imports): `occurrences` in the pipeline's env (numpy), `convert` in GNCE's env
 (gensim):
     python src/pipeline/methods/gnce_walks.py occurrences --graph DIR --terms roots.json --predicates p.json --out occ.json
     python src/pipeline/methods/gnce_walks.py convert --model embeddings.model --terms roots.json --predicates p.json
         --occurrences occ.json --out embeddings.json --report report.json
+    python src/pipeline/methods/gnce_walks.py subset --walks walks/walks.txt --roots train_roots.json --out DIR
 """
 import argparse
 import hashlib
@@ -52,6 +58,11 @@ def is_variable(term):
 def key(term):
     """GNCE's lookup key of a query term: <iri> -> iri, a literal as it is."""
     return term[1:-1] if term.startswith("<") else term
+
+
+def gnce_key(term):
+    """The key GNCE looks a term up by (utils.py: every < and > removed, inside typed literals too)."""
+    return term.replace("<", "").replace(">", "")
 
 
 def query_terms(files):
@@ -127,13 +138,32 @@ def convert(model_path, terms, predicates, occ):
             report["literals_without_walks"] += literal
             if len(report["examples_without_walks"]) < 10:
                 report["examples_without_walks"].append(t)
-        out[t] = {"embedding": vec, "occurence": occ.get(t, 0)}
+        out[gnce_key(t)] = {"embedding": vec, "occurence": occ.get(t, 0)}
     for p in predicates:
         if p in wv:      # a predicate without a word stays out: their utils give it a fixed random vector
-            out[p] = {"embedding": wv[p].tolist(), "occurence": occ.get(p, 0)}
+            out[gnce_key(p)] = {"embedding": wv[p].tolist(), "occurence": occ.get(p, 0)}
         else:
             report["predicates_without_vector"] += 1
     return out, report
+
+
+def subset_walks(walks, roots, out_dir):
+    """The walks starting at one of `roots` (keys), as streaming_pyrdf2vec.py's resumable output in out_dir:
+    walks.txt plus walked_entities.txt listing every root, so the walker walks nothing and fits Word2Vec on these."""
+    words = {literal_token(r) if r.startswith('"') else r for r in roots}
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kept = total = 0
+    with open(walks, encoding="utf-8") as f, open(out_dir / "walks.txt.tmp", "w", encoding="utf-8") as out:
+        for line in f:
+            total += 1
+            first = line.split(" ", 1)[0].rstrip("\n")
+            if first in words:
+                out.write(line)
+                kept += 1
+    (out_dir / "walks.txt.tmp").replace(out_dir / "walks.txt")
+    (out_dir / "walked_entities.txt").write_text("".join(f"{r}\n" for r in roots), encoding="utf-8")
+    return {"roots": len(roots), "walks": total, "kept": kept}
 
 
 def main(argv=None):
@@ -151,7 +181,14 @@ def main(argv=None):
     s.add_argument("--occurrences", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--report", required=True)
+    s = sub.add_parser("subset")
+    s.add_argument("--walks", required=True)
+    s.add_argument("--roots", required=True)
+    s.add_argument("--out", required=True)
     args = p.parse_args(argv)
+    if args.command == "subset":
+        print(json.dumps(subset_walks(args.walks, json.loads(Path(args.roots).read_text()), args.out)))
+        return
     terms, predicates = json.loads(Path(args.terms).read_text()), json.loads(Path(args.predicates).read_text())
     if args.command == "occurrences":
         occ = occurrences(args.graph, terms, predicates)

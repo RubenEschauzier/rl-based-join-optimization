@@ -24,8 +24,8 @@ def main():
     a = p.parse_args()
     cfg = load_config(a.config)
     old, new = a.old_repo.rstrip("/"), str(REPO)
-    steps = {**prepare.build_registry()._steps, **train.build_registry(cfg)._steps}
-    runner = Runner(cfg, prepare.build_registry(), echo=False)
+    steps = {**prepare.build_registry(cfg)._steps, **train.build_registry(cfg)._steps}
+    runner = Runner(cfg, prepare.build_registry(cfg), echo=False)
     for marker_path in sorted((runner.root / ".done").iterdir()):
         step = steps.get(marker_path.name)
         if step is None:

@@ -65,6 +65,7 @@ fice:
 gnce:
   rdf2vec:
     walker: streaming   # their generate_embeddings.py runs out of memory here (12-18): gnce_walks.py, same settings
+    inductive: true     # E4b (12-23): also GNCE as deployed, Word2Vec on the training constants' walks only, both variants
     # .214 left out: its disk was busy with the HPC dump copy (12-23)
     endpoints: [http://10.2.32.216:7000, http://10.2.32.216:7001, http://10.2.32.216:7002, http://10.2.32.216:7003,
                 http://10.2.32.216:7004, http://10.2.32.216:7005, http://10.2.32.216:7006, http://10.2.32.216:7007,

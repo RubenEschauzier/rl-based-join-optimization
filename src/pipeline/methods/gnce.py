@@ -24,6 +24,11 @@ Steps:
   exported file (`use_all_entities: false`). With `rdf2vec.walker: streaming` (WDBench, where theirs runs out of
   memory) the same settings streamed over several endpoints, resumable: src/pipeline/methods/gnce_walks.py.
   -> methods/gnce/rdf2vec/<dataset>/<dataset>_embeddings.json
+- gnce_rdf2vec_inductive (only with `rdf2vec.inductive: true`, streaming walker; E4b, decided 2026-12-23): GNCE
+  as deployed, knowing only the training queries. Word2Vec on the walks that start at a constant of the train
+  exports (no new walks), then the same conversion over all roots: a constant outside that vocabulary gets the
+  fixed random vector.
+  -> methods/gnce/rdf2vec/inductive/, methods/gnce/rdf2vec/<dataset>/<dataset>_embeddings_inductive.json
 - gnce_embeddings: every constant subject and object of every exported query has an embedding (GNCE raises
   KeyError otherwise; a predicate without one gets a fixed random vector there, which is only counted here).
 
@@ -37,6 +42,8 @@ train (PIPELINE_SPEC section 7, build stage 8):
   export, on the device train_gnce_env found. Their best_model.pt (lowest validation loss over full and
   sub-queries) goes to methods/gnce/trained.json, with the q-error of the validation full queries at that epoch
   (from their val_predictions, in E1's definition) for the comparison with GNCE-sq in E1.
+- train_gnce_drop_inductive, train_gnce_censored_inductive (with `rdf2vec.inductive`): the same on the inductive
+  embeddings, -> methods/gnce/runs/<variant>_inductive/, trained.json[<variant>_inductive].
 
     python -m src.pipeline.methods.gnce export --root ROOT [--external NAME ...] [--seed 0]
     python -m src.pipeline.methods.gnce embeddings --root ROOT --dataset NAME
@@ -75,7 +82,8 @@ DEFAULTS = {
     # walker "theirs": their generate_embeddings.py; "streaming": gnce_walks.py (same settings, WDBench scale) over
     # `endpoints` (default graph.endpoints), one walk process each, occurrences from the graph arrays in
     # `graph_arrays` (default <graph.cache>/graph), Word2Vec on `w2v_workers` threads
-    "rdf2vec": {"walker": "theirs", "endpoints": None, "graph_arrays": None, "w2v_workers": 8},
+    # inductive: also embeddings from the training constants' walks only, and a training run per variant on them
+    "rdf2vec": {"walker": "theirs", "endpoints": None, "graph_arrays": None, "w2v_workers": 8, "inductive": False},
     "export_seed": 0,
     # their configs/gnce_example.yaml, with our train / val split instead of train_ratio
     "train": {"epochs": 40, "learning_rate": 0.0001, "weight_decay": 0.0, "batch_size": 32, "seed": 42,
@@ -117,8 +125,24 @@ def unlabelled_dir(root):
     return method_dir(root) / "export" / "unlabelled"
 
 
-def embeddings_path(root, dataset):
-    return method_dir(root) / "rdf2vec" / dataset / f"{dataset}_embeddings.json"
+def embeddings_path(root, dataset, inductive=False):
+    return method_dir(root) / "rdf2vec" / dataset / f"{dataset}_embeddings{'_inductive' if inductive else ''}.json"
+
+
+INDUCTIVE = "_inductive"
+
+
+def inductive(cfg):
+    return bool(settings(cfg)["rdf2vec"].get("inductive"))
+
+
+def rdf2vec_inputs(cfg):
+    """gnce_rdf2vec's inputs: the graph and the gnce section, without rdf2vec.inductive (another step's)."""
+    g = cfg.get("gnce")
+    if isinstance(g, dict) and isinstance(g.get("rdf2vec"), dict) and "inductive" in g["rdf2vec"]:
+        r = {k: v for k, v in g["rdf2vec"].items() if k != "inductive"}
+        g = {**g, "rdf2vec": r} if r else {k: v for k, v in g.items() if k != "rdf2vec"}
+    return {"graph": cfg["graph"], "gnce": g}
 
 
 def submodule_commit():
@@ -401,6 +425,45 @@ def check_rdf2vec(ctx):
         raise RuntimeError(f"{path} missing")
 
 
+def train_files(root, variants):
+    return [export_path(root, v, "train") for v in variants]
+
+
+def run_rdf2vec_inductive(ctx):
+    """Deployed GNCE (E4b): Word2Vec on the walks of the training constants only, converted over all roots."""
+    from src.pipeline.methods import gnce_walks
+    s = settings(ctx.cfg)
+    if s["rdf2vec"]["walker"] != "streaming":
+        raise ValueError("gnce.rdf2vec.inductive needs walker: streaming (the walks file per root)")
+    work = method_dir(ctx.root) / "rdf2vec"
+    out = work / "inductive"
+    if out.exists():
+        shutil.rmtree(out)
+    roots, _ = gnce_walks.query_terms(train_files(ctx.root, s["variants"]))
+    train_roots = out / "train_roots.json"
+    out.mkdir(parents=True)
+    train_roots.write_text(json.dumps(roots))
+    script = Path(gnce_walks.__file__)
+    ctx.run_cmd([sys.executable, script, "subset", "--walks", work / "walks" / "walks.txt", "--roots", train_roots,
+                 "--out", out], stamp=True)
+    v = gnce_walks.WORD2VEC
+    ctx.run_cmd([env_python(ctx.cfg), REPO / "streaming_pyrdf2vec.py", "--endpoint", "http://unused",
+                 "--entities_file", train_roots, "--output", out, "--resume", "--dimensions", v["dimensions"],
+                 "--epochs", v["epochs"], "--window", v["window"], "--min_count", v["min_count"], "--sg", v["sg"],
+                 "--workers", s["rdf2vec"]["w2v_workers"], "--no_json"], cwd=REPO, stamp=True)
+    ctx.run_cmd([env_python(ctx.cfg), script, "convert", "--model", out / "embeddings.model",
+                 "--terms", work / "roots.json", "--predicates", work / "predicates.json",
+                 "--occurrences", work / "occurrences.json",
+                 "--out", embeddings_path(ctx.root, ctx.cfg["dataset"], inductive=True),
+                 "--report", out / "report.json"], stamp=True)
+
+
+def check_rdf2vec_inductive(ctx):
+    path = embeddings_path(ctx.root, ctx.cfg["dataset"], inductive=True)
+    if not path.exists():
+        raise RuntimeError(f"{path} missing")
+
+
 # gnce_embeddings -------------------------------------------------------------------------------------------------
 
 def coverage(root, dataset, variants):
@@ -409,7 +472,7 @@ def coverage(root, dataset, variants):
         emb = json.load(f)
 
     def has(term):
-        entry = emb.get(term.strip("<>"))
+        entry = emb.get(term.replace("<", "").replace(">", ""))     # their utils.py's lookup
         return entry is not None and "embedding" in entry
 
     out = {}
@@ -432,17 +495,17 @@ def run_embeddings(ctx):
 
 # train (stage 8) -------------------------------------------------------------------------------------------------
 
-def write_train_config(cfg, variant, out_path, overrides=None, num_queries=(-1, -1)):
+def write_train_config(cfg, variant, out_path, overrides=None, num_queries=(-1, -1), inductive=False):
     """Their training config: our train split as `train`, our val split as `validation` (no train_ratio split)."""
     s = settings(cfg)
     t = {**s["train"], **(overrides or {})}
     root, dataset = cfg["root"], cfg["dataset"]
-    emb = str(embeddings_path(root, dataset))
+    emb = str(embeddings_path(root, dataset, inductive=inductive))
     data = [{"dataset_name": f"{dataset}-{split}", "query_type": "mixed",
              "queries_path": str(export_path(root, variant, split)), "embeddings_path": emb,
              "batch_size": t["batch_size"], "split": their, "num_queries": n}
             for split, their, n in (("train", "train", num_queries[0]), ("val", "validation", num_queries[1]))]
-    config = {"data": data, "output_dir": str(method_dir(root) / "runs" / variant),
+    config = {"data": data, "output_dir": str(runs_dir(root, variant + (INDUCTIVE if inductive else ""))),
               **{k: t[k] for k in ("epochs", "learning_rate", "weight_decay", "seed", "device", "save_every",
                                    "random_embeddings", "use_occurrence", "max_occurrence")}}
     out_path = Path(out_path)
@@ -567,16 +630,19 @@ def train_inputs(cfg):
     return {"train": s["train"], "patches": setup_inputs(cfg)["patches"]}
 
 
-def make_train_run(variant):
+def make_train_run(variant, inductive=False):
+    """The run of `variant`; inductive: on the inductive embeddings, recorded as <variant>_inductive."""
+    name = variant + (INDUCTIVE if inductive else "")
+
     def run(ctx):
-        require_prepared(ctx, PREPARED)
-        drop_trained(ctx.root, "gnce", variant)
+        require_prepared(ctx, PREPARED + (("gnce_rdf2vec_inductive",) if inductive else ()))
+        drop_trained(ctx.root, "gnce", name)
         env = json.loads(train_env_path(ctx.root).read_text())
         t = settings(ctx.cfg)["train"]
         device = env["device"] if t["device"] == "auto" else t["device"]
-        out = runs_dir(ctx.root, variant)
+        out = runs_dir(ctx.root, name)
         config = write_train_config(ctx.cfg, variant, out / "train_config.yaml", overrides={"device": device},
-                                    num_queries=tuple(t["num_queries"]))
+                                    num_queries=tuple(t["num_queries"]), inductive=inductive)
         before = run_dirs(out, f"{RUN_NAME}_*")
         run_train(ctx.cfg, variant, config, RUN_NAME, run=ctx.run_cmd, python=env["python"])
         run_dir = new_run_dir(out, before, f"{RUN_NAME}_*")
@@ -585,7 +651,7 @@ def make_train_run(variant):
         epoch = int(best["epoch"])
         qerr = val_qerror(ctx.root, variant, run_dir / "val_predictions" / f"epoch_{epoch:04d}",
                           n_val=t["num_queries"][1])
-        record_trained(ctx.root, "gnce", variant, {
+        record_trained(ctx.root, "gnce", name, {
             "run_dir": str(run_dir), "checkpoint": str(run_dir / "checkpoints" / "best_model.pt"),
             "config": str(config), "best_epoch": epoch, "epochs": len(progress), "device": device,
             "python": env["python"], "val": best, "val_qerror": qerr})

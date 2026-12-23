@@ -12,6 +12,7 @@ train steps carry a `train_` prefix. A train step reruns when one of prepare's s
 | train_ours | ours | methods/ours/runs/, methods/ours/trained.json["ours"] |
 | train_gnce_env | gnce | methods/gnce/train_env.json (CUDA torch env, or CPU fallback) |
 | train_gnce_drop, train_gnce_censored | gnce | methods/gnce/runs/<variant>/, methods/gnce/trained.json[<variant>] |
+| train_gnce_{drop,censored}_inductive | gnce | with gnce.rdf2vec.inductive (E4b): runs/<variant>_inductive/ |
 | train_fice_drop, train_fice_censored | fice | methods/fice/runs/<variant>/, methods/fice/trained.json[<variant>] |
 
 Only the variants in the config's `gnce.variants` / `fice.variants` get a step. `qlever` trains nothing.
@@ -36,6 +37,12 @@ def build_registry(cfg):
     for variant in gnce.settings(cfg)["variants"]:
         add(Step(f"train_{variant}", gnce.make_train_run(variant), needs=("train_gnce_env",), method="gnce",
                  check=gnce.make_train_check(variant), inputs=gnce.train_inputs, after=gnce.PREPARED))
+    if gnce.inductive(cfg):        # E4b, after the transductive runs
+        for variant in gnce.settings(cfg)["variants"]:
+            name = variant + gnce.INDUCTIVE
+            add(Step(f"train_{name}", gnce.make_train_run(variant, inductive=True), needs=("train_gnce_env",),
+                     method="gnce", check=gnce.make_train_check(name), inputs=gnce.train_inputs,
+                     after=gnce.PREPARED + ("gnce_rdf2vec_inductive",)))
     for variant in fice.settings(cfg)["variants"]:
         add(Step(f"train_{variant}", fice.make_train_run(variant), method="fice",
                  check=fice.make_train_check(variant), inputs=fice.train_inputs, after=fice.PREPARED))

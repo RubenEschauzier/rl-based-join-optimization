@@ -32,8 +32,9 @@ def _export_inputs(cfg):
     return {"gnce": g}
 
 
-def build_registry():
-    """The step graph. Step bodies are filled in by the build stages of PIPELINE_SPEC section 12."""
+def build_registry(cfg=None):
+    """The step graph. Step bodies are filled in by the build stages of PIPELINE_SPEC section 12. cfg: only for the
+    steps a setting adds (gnce.rdf2vec.inductive); without it, the steps every config has."""
     r = Registry()
     add = r.add
     # shared (5.1)
@@ -56,8 +57,11 @@ def build_registry():
     add(Step("gnce_export", gnce.run_export, needs=("labels", "external_test"), method="gnce",
              check=gnce.check_export, inputs=_export_inputs))
     add(Step("gnce_rdf2vec", gnce.run_rdf2vec, needs=("gnce_setup", "gnce_export"), method="gnce",
-             check=gnce.check_rdf2vec, inputs=lambda cfg: {"graph": cfg["graph"], "gnce": cfg.get("gnce")}))
+             check=gnce.check_rdf2vec, inputs=gnce.rdf2vec_inputs))
     add(Step("gnce_embeddings", gnce.run_embeddings, needs=("gnce_export", "gnce_rdf2vec"), method="gnce"))
+    if cfg is not None and gnce.inductive(cfg):        # E4b: deployed GNCE, embeddings from the training constants' walks only
+        add(Step("gnce_rdf2vec_inductive", gnce.run_rdf2vec_inductive, needs=("gnce_rdf2vec",), method="gnce",
+                 check=gnce.check_rdf2vec_inductive, inputs=gnce.rdf2vec_inputs))
     # fice: official code, two variants (src/pipeline/methods/fice.py)
     add(Step("fice_setup", fice.run_setup, method="fice", check=fice.check_setup, inputs=fice.setup_inputs))
     add(Step("fice_graph", fice.run_graph, needs=("fice_setup",), method="fice", check=fice.check_graph,
@@ -91,7 +95,7 @@ def main(argv=None, registry=None):
     args = common_args("Prepare a dataset for every method in its config.").parse_args(argv)
     try:
         cfg = load_config(args.config)
-        runner = Runner(cfg, registry or build_registry())
+        runner = Runner(cfg, registry or build_registry(cfg))
         print(runner.describe(only=args.only, from_step=args.from_step))
         if args.dry_run:
             return 0
