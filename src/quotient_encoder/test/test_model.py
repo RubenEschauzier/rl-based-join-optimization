@@ -13,7 +13,7 @@ from src.models.model_instantiator import ModelFactory
 from src.quotient_encoder.build import build
 from src.quotient_encoder.data import GraphDictionary, NumericTerms, graph_ids
 from src.quotient_encoder.joint_model import JointQuotientEstimator, pattern_pairs
-from src.quotient_encoder.model import QuotientFactorEncoder
+from src.quotient_encoder.model import QuotientFactorEncoder, QuotientFactorGNN, heaviest_triples
 from src.quotient_encoder.test.test_build import _graph
 
 D = 16
@@ -86,6 +86,55 @@ def test_gradients_reach_every_part(index, tmp_path):
     for name, module in groups.items():
         grads = [p.grad for p in module.parameters()]
         assert all(g is not None for g in grads) and any(g.abs().sum() > 0 for g in grads), name
+
+
+def test_super_feature_chunks(index, monkeypatch):
+    """Chunks give the same states and gradients, also with a supernode larger than a chunk and one without rows."""
+    torch.manual_seed(0)
+    gnn = QuotientFactorEncoder(index, hidden=D, layers=1).gnn.double().train()
+    owner = torch.tensor([0] * 2 + [1] * 9 + [2] + [4] * 3 + [5] * 4)      # 3 and 6 have no rows
+    feature = torch.arange(len(owner)) % gnn.feature_emb.num_embeddings
+    moments = torch.randn(len(owner), 4, dtype=torch.double)
+    weight = torch.randn(7, D, dtype=torch.double)
+
+    def run(chunk):
+        monkeypatch.setattr(QuotientFactorGNN, "FEATURE_CHUNK", chunk)
+        gnn.zero_grad()
+        out = gnn._super_features(feature, moments, owner, 7)
+        (out * weight).sum().backward()
+        return [out.detach()] + [p.grad.clone() for m in (gnn.feature_emb, gnn.sf_msg, gnn.sf_out)
+                                 for p in m.parameters()]
+
+    whole = run(100)
+    for chunk in (1, 2, 4, 18):
+        for a, b in zip(run(chunk), whole):
+            assert torch.allclose(a, b, atol=1e-12)
+    gnn.eval()
+    assert torch.allclose(gnn._super_features(feature, moments, owner, 7), whole[0], atol=1e-12)
+
+
+def test_heaviest_triples():
+    t_p = np.array([0, 0, 0, 1, 1, 2, 0])
+    count = np.array([9, 7, 8, 2, 1, 3, 7], dtype=np.float32)
+    assert heaviest_triples(t_p, count, 5, per_predicate=1).tolist() == [0, 1, 2, 3, 5]    # the tie goes to row 1
+    assert heaviest_triples(t_p, count, 3, per_predicate=1).tolist() == [0, 3, 5]
+    assert heaviest_triples(t_p, count, 3, per_predicate=0).tolist() == [0, 1, 2]
+    assert heaviest_triples(t_p, count, 99).tolist() == list(range(7))
+
+
+def test_max_triples(index, tmp_path):
+    full = QuotientFactorEncoder(index, hidden=D, layers=2)
+    n = len(full.t_s)
+    assert len(QuotientFactorEncoder(index, hidden=D, layers=2, max_triples=n).t_s) == n
+    capped = QuotientFactorEncoder(index, hidden=D, layers=2, max_triples=n - 2)
+    keep = torch.as_tensor(heaviest_triples(full.t_p.numpy(), full.triple_x[:, 0].numpy(), n - 2))
+    assert len(keep) == n - 2
+    for name in ("triple_x", "t_s", "t_p", "t_o"):
+        assert torch.equal(getattr(capped, name), getattr(full, name)[keep]), name
+    for name in ("super_x", "pred_x", "super_feat_m"):
+        assert torch.equal(getattr(capped, name), getattr(full, name)), name
+    H_S, H_R = capped.encode_quotient()
+    assert H_S.shape == (len(full.super_x), D) and H_R.shape == (len(full.pred_x), D)
 
 
 def test_materialized_tables_match_online(index, tmp_path):

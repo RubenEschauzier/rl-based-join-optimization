@@ -60,6 +60,8 @@ def build_model(cfg, device):
     enc_cfg, joint_cfg = cfg["encoder"], cfg["joint"]
     shared = dict(hidden=enc_cfg["hidden"], layers=enc_cfg["layers"], checkpoint=enc_cfg.get("checkpoint", False),
                   super_feature_moments=enc_cfg["super_feature_moments"])
+    if "max_triples" in enc_cfg:
+        shared["max_triples"] = enc_cfg["max_triples"]
     if "local" in enc_cfg:
         if enc_cfg.get("moment_transform", "none") != "none":
             raise ValueError("moment_transform applies to the incidence rows, which the local encoder does not read")

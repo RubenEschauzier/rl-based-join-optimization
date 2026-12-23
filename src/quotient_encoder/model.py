@@ -27,6 +27,10 @@ from torch.utils.checkpoint import checkpoint
 from src.quotient_encoder.build import INCIDENCE_MOMENTS
 
 
+MAX_TRIPLES = 600_000       # quotient triples of the local encoder: about 7 GB of GPU memory in Stage A
+PER_PREDICATE = 5
+
+
 def _block(i, o):
     return nn.Sequential(nn.Linear(i, o), nn.LayerNorm(o), nn.SiLU())
 
@@ -87,6 +91,8 @@ def gather_rows(ptr, entity_ids):
 
 
 class QuotientFactorGNN(nn.Module):
+    FEATURE_CHUNK = 500_000     # (block, feature) rows per checkpointed chunk, about 1 GB of GPU memory
+
     def __init__(self, n_features, hidden=128, layers=3, super_feature_moments=True, use_checkpoint=False):
         super().__init__()
         d = hidden
@@ -112,11 +118,33 @@ class QuotientFactorGNN(nn.Module):
         h_R = h_R + self.upd_R[l](sum_max(self.msg_p[l](h_T), t_p, n_R))
         return h_S, h_R, h_T
 
+    def _super_feature_rows(self, feature, moments, owner, n):
+        return self.sf_out(sum_max(self.sf_msg(torch.cat([self.feature_emb(feature), moments], 1)), owner, n))
+
+    def _super_features(self, feature, moments, owner, n):
+        """Every supernode's degree profile. The rows are sorted by supernode, so a chunk holds all rows of its
+        supernodes; in training the chunks are recomputed in the backward pass."""
+        if len(owner) <= self.FEATURE_CHUNK:
+            return self._super_feature_rows(feature, moments, owner, n)
+        end = torch.cumsum(torch.bincount(owner, minlength=n), 0)           # rows up to and including a supernode
+        cuts = torch.arange(self.FEATURE_CHUNK, len(owner), self.FEATURE_CHUNK, device=owner.device)
+        nodes = torch.unique(torch.cat([cuts.new_tensor([0, n]), torch.searchsorted(end, cuts)]))
+        rows = torch.cat([end.new_zeros(1), end])[nodes].tolist()
+        nodes, parts = nodes.tolist(), []
+        for i in range(len(nodes) - 1):
+            chunk = slice(rows[i], rows[i + 1])
+            args = feature[chunk], moments[chunk], owner[chunk] - nodes[i], nodes[i + 1] - nodes[i]
+            if self.training and torch.is_grad_enabled():
+                # not reentrant: none of the inputs needs a gradient, only the parameters
+                parts.append(checkpoint(self._super_feature_rows, *args, use_reentrant=False))
+            else:
+                parts.append(self._super_feature_rows(*args))
+        return torch.cat(parts)
+
     def forward(self, g):
         h_S, h_R, h_T = self.in_S(g["super_x"]), self.in_R(g["pred_x"]), self.in_T(g["triple_x"])
         if self.super_feature_moments:
-            msg = self.sf_msg(torch.cat([self.feature_emb(g["super_feat_f"]), g["super_feat_m"]], 1))
-            h_S = h_S + self.sf_out(sum_max(msg, g["super_feat_owner"], h_S.shape[0]))
+            h_S = h_S + self._super_features(g["super_feat_f"], g["super_feat_m"], g["super_feat_owner"], len(h_S))
         t_s, t_p, t_o = g["t_s"], g["t_p"], g["t_o"]
         for l in range(len(self.to_T)):
             if self.use_checkpoint and self.training and torch.is_grad_enabled():
@@ -198,6 +226,54 @@ def transform_moments(ptr, feat, moments, mode, heavy_s1=256.0, hub_degree=1024.
                  "rows_changed": float(1 - exact_row.mean())}
 
 
+class DensePairs(nn.Module):
+    """pred_pairs as one [F, F, 7] table (build.py)."""
+
+    def __init__(self, stats):
+        super().__init__()
+        self.register_buffer("stats", torch.as_tensor(stats), persistent=False)
+        self.width = stats.shape[-1]
+
+    def forward(self, f1, f2):
+        return self.stats[f1, f2]
+
+
+class SparsePairs(nn.Module):
+    """pred_pairs as sorted keys f1 * F + f2 with f1 <= f2 (local_encoder.quotient_pass); zeros for absent pairs."""
+
+    SWAPPED = [0, 1, 3, 2, 5, 4, 6]             # the columns of (f2, f1)
+
+    def __init__(self, key, stats, n_features):
+        super().__init__()
+        self.n_features, self.width = n_features, stats.shape[-1]
+        self.register_buffer("key", torch.as_tensor(key), persistent=False)
+        self.register_buffer("stats", torch.as_tensor(stats), persistent=False)
+
+    def forward(self, f1, f2):
+        want = torch.minimum(f1, f2) * self.n_features + torch.maximum(f1, f2)
+        at = torch.searchsorted(self.key, want).clamp(max=len(self.key) - 1)
+        stats = self.stats[at]
+        stats = torch.where((f1 > f2)[:, None], stats[:, self.SWAPPED], stats)
+        return stats * (self.key[at] == want)[:, None]
+
+
+def predicate_pairs(path):
+    with np.load(path) as f:
+        if "key" in f:
+            return SparsePairs(f["key"], f["stats"], int(f["n_features"]))
+        return DensePairs(f["stats"])
+
+
+def heaviest_triples(t_p, count, max_triples, per_predicate=PER_PREDICATE):
+    """Rows (ascending) of the max_triples quotient triples with the most edges. The per_predicate heaviest triples of
+    every predicate go first, so that no predicate drops out of the quotient graph."""
+    order = np.lexsort((-count, t_p))
+    predicate = t_p[order]
+    rank = np.empty(len(order), dtype=np.int64)
+    rank[order] = np.arange(len(order)) - np.searchsorted(predicate, predicate)
+    return np.sort(np.lexsort((-count, rank >= per_predicate))[:max_triples])
+
+
 def as_long(a):
     return torch.as_tensor(np.asarray(a, dtype=np.int64))
 
@@ -205,28 +281,43 @@ def as_long(a):
 class QuotientEncoder(nn.Module):
     """The quotient graph (build.py output) as buffers, Stage A, and the exact moments of (entity, feature)
     requests. Subclasses encode the entities: batch_rows gives the moment rows (owner, feature, supernode, moments)
-    of a batch's distinct entities, encode_batch their H_V. aux_loss: set by encode_batch, added to the training loss."""
+    of a batch's distinct entities, encode_batch their H_V. aux_loss: set by encode_batch, added to the training loss.
+    max_triples: Stage A reads only the heaviest quotient triples (heaviest_triples), None reads all of them. The
+    statistics of the blocks and the predicates always cover every edge."""
 
     aux_loss = 0.0
 
-    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False):
+    def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False,
+                 max_triples=None):
         super().__init__()
         q = np.load(Path(index_directory) / "quotient_graph.npz")
+        triples = {name: q[name] for name in ("triple_x", "t_s", "t_p", "t_o")}
+        if max_triples is not None and len(triples["t_p"]) > max_triples:
+            count = triples["triple_x"][:, 0]                               # log1p of the number of edges
+            keep = heaviest_triples(triples["t_p"], count, max_triples)
+            edges = np.expm1(count.astype(np.float64))
+            print(f"[qf] {len(keep):,} of {len(count):,} quotient triples kept, with "
+                  f"{edges[keep].sum() / edges.sum():.1%} of the edges", flush=True)
+            triples = {name: values[keep] for name, values in triples.items()}
         self.n_entities, self.n_predicates = int(q["n_entities"]), int(q["n_predicates"])
         self.n_features = 2 * self.n_predicates
         self.hidden = hidden
         self.predicate_iris = q["predicate_iris"]
         self._graph_keys = []
         for name, value in [("super_x", torch.as_tensor(q["super_x"])), ("pred_x", torch.as_tensor(q["pred_x"])),
-                            ("triple_x", torch.as_tensor(q["triple_x"])), ("t_s", as_long(q["t_s"])),
-                            ("t_p", as_long(q["t_p"])), ("t_o", as_long(q["t_o"])),
+                            ("triple_x", torch.as_tensor(triples["triple_x"])), ("t_s", as_long(triples["t_s"])),
+                            ("t_p", as_long(triples["t_p"])), ("t_o", as_long(triples["t_o"])),
                             ("super_feat_f", as_long(q["super_feat_f"])),
                             ("super_feat_m", torch.as_tensor(q["super_feat_m"])),
                             ("super_feat_owner", as_long(np.repeat(np.arange(len(q["super_feat_ptr"]) - 1),
-                                                                   np.diff(q["super_feat_ptr"])))),
-                            ("entity_super", as_long(q["entity_super"]))]:
+                                                                   np.diff(q["super_feat_ptr"]))))]:
             self.register_buffer(name, value, persistent=False)
             self._graph_keys.append(name)
+        # Large graphs keep the supernode of every entity in a mapped file, out of the GPU.
+        in_graph = "entity_super" in q
+        self.entity_blocks = (q["entity_super"] if in_graph
+                              else np.load(Path(index_directory) / "entity_super.npy", mmap_mode="r"))
+        self.register_buffer("entity_super", as_long(self.entity_blocks) if in_graph else None, persistent=False)
         self.gnn = QuotientFactorGNN(self.n_features, hidden, layers, super_feature_moments, checkpoint)
 
     def encode_quotient(self):
@@ -241,17 +332,25 @@ class QuotientEncoder(nn.Module):
     def qc_moments(self, rows, request_local, request_feature):
         """log1p moments of the rows of entity request_local (index into the encoded entities) on feature
         request_feature, aggregated over supernodes; zeros where the entity has no such row."""
+        if len(request_local) == 0:
+            return rows[3].new_zeros(0, INCIDENCE_MOMENTS)
+        return self.read_moments(self.aggregate_moments(rows), request_local, request_feature)
+
+    def aggregate_moments(self, rows):
+        """Sorted keys owner * n_features + feature, and their log1p moments over all supernodes."""
         owner, feat, _, moments = rows
-        F = self.n_features
-        if len(owner) == 0 or len(request_local) == 0:
-            return moments.new_zeros(len(request_local), INCIDENCE_MOMENTS)
-        keys, inverse = torch.unique(owner * F + feat, return_inverse=True)
+        keys, inverse = torch.unique(owner * self.n_features + feat, return_inverse=True)
         linear = torch.expm1(moments)
         sums = linear.new_zeros(len(keys), 4).index_add_(0, inverse, linear[:, :4])
         maxima = linear.new_zeros(len(keys), 2).scatter_reduce(
             0, inverse[:, None].expand(-1, 2), linear[:, 4:], "amax", include_self=False)
-        agg = torch.log1p(torch.cat([sums, maxima], 1))
-        want = request_local * F + request_feature
+        return keys, torch.log1p(torch.cat([sums, maxima], 1))
+
+    def read_moments(self, aggregated, request_local, request_feature):
+        keys, agg = aggregated
+        if len(keys) == 0:
+            return agg.new_zeros(len(request_local), INCIDENCE_MOMENTS)
+        want = request_local * self.n_features + request_feature
         pos = torch.searchsorted(keys, want).clamp(max=len(keys) - 1)
         hit = keys[pos] == want
         return torch.where(hit[:, None], agg[pos], torch.zeros_like(agg[pos]))
@@ -262,8 +361,8 @@ class QuotientFactorEncoder(QuotientEncoder):
     load time (transform_moments); qc_moments reads the same rows, so it sees them too."""
 
     def __init__(self, index_directory, hidden=128, layers=3, super_feature_moments=True, checkpoint=False,
-                 moment_transform="none", heavy_s1=256.0, hub_degree=1024.0):
-        super().__init__(index_directory, hidden, layers, super_feature_moments, checkpoint)
+                 moment_transform="none", heavy_s1=256.0, hub_degree=1024.0, max_triples=None):
+        super().__init__(index_directory, hidden, layers, super_feature_moments, checkpoint, max_triples)
         inc = np.load(Path(index_directory) / "entity_incidence.npz")
         inc_ptr, inc_feat = inc["ptr"], inc["feat"]
         inc_moments, stats = transform_moments(inc_ptr, inc_feat, inc["moments"], moment_transform,
