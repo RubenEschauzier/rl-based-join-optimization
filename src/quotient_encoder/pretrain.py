@@ -22,6 +22,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+# Variable-size local-graph batches fragment the CUDA cache (WDBench 10k run: OOM at epoch 6); expandable segments
+# let freed memory be reused for differently sized tensors. Set before torch touches CUDA; an explicit env var wins.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 import yaml
