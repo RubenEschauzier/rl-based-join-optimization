@@ -3,7 +3,7 @@
 #
 #   export PROJECT=<GPULab project>
 #   dockerfiles/gpulab/submit_fice_wdbench.sh copy       1. a small job that only waits, to copy the data into (below)
-#   dockerfiles/gpulab/submit_fice_wdbench.sh prepare    2. FICE's graph, once; no GPU, estimated 1-2 h
+#   dockerfiles/gpulab/submit_fice_wdbench.sh prepare    2. FICE's graph, once; no GPU, took 2.6 h (CLUSTER_ID=any: any free node)
 #   dockerfiles/gpulab/submit_fice_wdbench.sh train      3. H200: fice_drop, then fice_censored
 #   DRY_RUN=1 ... prints the job, submits nothing.
 #
@@ -14,10 +14,10 @@
 #   VW="ssh -J vw-bastion"; D=/project_ghent/fice_wdbench
 #   ssh $JOB "mkdir -p $D"
 #   $VW reschauz@10.2.32.224 'tar -C hpc_stage -cf - repo' | ssh $JOB "tar -C $D --no-same-owner -xf -"
-#   tar -cf - src experiments dockerfiles external/patches external/locks | ssh $JOB "tar -C $D/repo --no-same-owner -xf -"
+#   git archive HEAD src experiments dockerfiles external/patches external/locks | ssh $JOB "tar -C $D/repo --no-same-owner -xf -"
 #   $VW reschauz@10.2.32.214 'cat hpc_stage/truthy_direct_properties.nt.zst' | ssh $JOB \
 #     "mkdir -p $D/repo/data/qlever/qlever_wdbench/input && cat > $D/repo/data/qlever/qlever_wdbench/input/truthy_direct_properties.nt.zst"
-# then cancel the copy job. The third line brings the current code over the copy staged for the HPC. A broken dump
+# then cancel the copy job. The git archive line brings the committed code over the copy staged for the HPC. A broken dump
 # copy is caught in step 2 (zstd checksum).
 #
 # If a job is halted, GPULab queues it again; if it fails or hits MAX_DURATION, submit the same step again: it
@@ -31,7 +31,9 @@ STAGE=${1:?copy, prepare or train}
 : "${PROJECT:?Set PROJECT to your GPULab project name}"
 GPULAB_CERT="${GPULAB_CERT:-${HOME}/pemfiles/login_ilabt_imec_be_reschauz@ugent.be.pem}"
 IMAGE="${IMAGE:-buildpack-deps:bookworm}"          # git, curl, a recent glibc; the run script installs the rest
-CLUSTER_ID="${CLUSTER_ID:-11}"                     # 11 = H200; copy and prepare need no GPU
+# 11 = H200. "any": GPULab picks a free node (copy does this by default; prepare can too, neither needs a GPU).
+[[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}"
+cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUSTER_ID},"
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
 RUN=/project_ghent/fice_wdbench/repo/dockerfiles/gpulab/run_fice_wdbench.sh
 
@@ -62,7 +64,7 @@ job_json=$(cat <<EOF
       "storage": [{"hostPath": "/project_ghent", "containerPath": "/project_ghent"}${tmpfs}]
     },
     "resources": {
-      "clusterId": ${CLUSTER_ID},
+      ${cluster_json}
       "gpus": ${gpus},
       "cpus": ${CPUS:-$cpus},
       "cpuMemoryGb": ${CPU_MEMORY_GB:-$memory}
