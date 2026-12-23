@@ -22,6 +22,10 @@ Patches:
   it, each epoch writes checkpoints/last.pt (model, optimizer, scheduler, epoch, best loss, metric history, RNG) and
   a rerun continues the newest unfinished run (no final_model.pt) after its last epoch: chained HPC jobs under a
   72 h walltime (WDBench, decided 2026-12-23). Off by default, so YAGO's finished runs keep their inputs.
+- fice-large-graph.patch (both, only with fice.large_graph): their sampler fills a global -> local id array over every
+  node of the factor graph for each batch (13 GB on WDBench) and ships its entity part to the GPU, unread. The patch
+  looks the few hundred ids up in the sampled ids instead; batches are identical (test_large_graph_batches_match).
+  FICE_FACTOR_STORE_DIR can point training at a copy of the factor graph files on faster storage.
 - fice-censored-loss.patch (fice_censored): a query flagged `"censored": true` has a lower bound as y; its smooth L1
   is 0 when the prediction is at or above the bound, and ranking pairs whose smaller item is censored are left out.
 Zero counts need no patch: FICE's target is log1p(y), so y = 0 is the target 0 (decided 2026-12-10).
@@ -56,6 +60,7 @@ train (PIPELINE_SPEC section 7, build stage 8):
     python -m src.pipeline.methods.fice export --root ROOT --dataset NAME [--variants ...] [--seed 0]
 """
 import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -66,6 +71,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -106,7 +112,9 @@ DEFAULTS = {
 
 
 def variant_patches(s, variant):
-    return VARIANTS[variant] + (["fice-resume.patch"] if s["train"].get("resume") else [])
+    # optional ones only when the config asks for them: a new default would change the markers of finished datasets
+    return (VARIANTS[variant] + (["fice-resume.patch"] if s["train"].get("resume") else [])
+            + (["fice-large-graph.patch"] if s.get("large_graph") else []))
 
 
 def settings(cfg):
@@ -165,9 +173,18 @@ def setup_inputs(cfg):
             "patches": {p: _digest(PATCHES / p) for v in s["variants"] for p in variant_patches(s, v)}}
 
 
-def graph_inputs(cfg):
+def graph_source(cfg):
+    """graph.nt, or graph.nt + ".zst" when only the compressed dump is there; None when neither is."""
     nt = cfg["graph"].get("nt")
-    st = repo_path(nt).stat() if nt and repo_path(nt).exists() else None
+    if not nt:
+        return None
+    path = repo_path(nt)
+    return next((p for p in (path, path.with_name(path.name + ".zst")) if p.exists()), None)
+
+
+def graph_inputs(cfg):
+    nt, source = cfg["graph"].get("nt"), graph_source(cfg)
+    st = source.stat() if source else None
     return {"nt": nt, "size": st.st_size if st else None, "mtime": int(st.st_mtime) if st else None}
 
 
@@ -269,10 +286,11 @@ GRAPH_PHASES = ("load", "graph")
 
 
 def link_graph(cfg):
-    """graph.nt linked as data/<graph>/raw/<graph>.nt; the processed cache cleared (FICE keys it on the name)."""
-    nt = cfg["graph"].get("nt")
-    if not nt or not repo_path(nt).exists():
-        raise ValueError(f"fice reads the graph from N-Triples: graph.nt {nt!r} does not exist")
+    """graph.nt linked as data/<graph>/raw/<graph>.nt; the processed cache cleared (FICE keys it on the name).
+    A compressed dump is not linked but streamed into the parse (streamed_dump)."""
+    source = graph_source(cfg)
+    if source is None:
+        raise ValueError(f"fice reads the graph from N-Triples: graph.nt {cfg['graph'].get('nt')!r} does not exist")
     graph = graph_name(cfg["dataset"])
     base = data_dir(cfg["root"]) / graph
     shutil.rmtree(base / "processed", ignore_errors=True)
@@ -281,8 +299,34 @@ def link_graph(cfg):
     link = raw / f"{graph}.nt"
     if link.is_symlink() or link.exists():
         link.unlink()
-    link.symlink_to(repo_path(nt).resolve())
+    if source.suffix == ".zst":
+        link.touch()              # FICE only checks that it exists once the graph is parsed
+    else:
+        link.symlink_to(source.resolve())
     return link
+
+
+@contextlib.contextmanager
+def streamed_dump(link, source):
+    """`link` as a pipe that `zstd -d` writes `source` into: their parse reads the file once, front to back, so the
+    dump is never unpacked on disk. An empty file takes its place afterwards. Raises when zstd did not get to the
+    end of the dump, whose checksum it verifies: the graph would be cut short."""
+    with tempfile.TemporaryDirectory(prefix="fice_dump_") as tmp:   # a local pipe: link may be on NFS
+        pipe = Path(tmp) / "dump.nt"
+        os.mkfifo(pipe)
+        link.unlink()
+        link.symlink_to(pipe)
+        # sh opens the pipe before zstd starts and waits there for the parse: no output is lost, a failure is an EOF
+        zstd = subprocess.Popen(["sh", "-c", 'exec zstd -dcq -- "$1" > "$2"', "sh", str(source), str(pipe)])
+        try:
+            yield
+            if zstd.wait(timeout=60) != 0:
+                raise RuntimeError(f"zstd failed on {source} (exit {zstd.returncode}): the parsed graph is incomplete")
+        finally:
+            zstd.kill()
+            zstd.wait()
+            link.unlink()
+            link.touch()
 
 
 def parse_time_v(text):
@@ -305,16 +349,20 @@ def run_graph(ctx):
     graph = graph_name(ctx.cfg["dataset"])
     code = code_dir(ctx.root, settings(ctx.cfg)["variants"][0])
     report = method_dir(ctx.root) / "graph_build.json"
-    ctx.log(f"{link} -> {os.readlink(link)}")
-    result = {"graph": graph, "nt": str(link.resolve()), "graph_type": GRAPH_TYPE, "phases": {}}
+    source = graph_source(ctx.cfg)
+    compressed = source.suffix == ".zst"
+    ctx.log(f"{link} {'streamed from' if compressed else '->'} {source}")
+    result = {"graph": graph, "nt": str(source.resolve()), "graph_type": GRAPH_TYPE, "phases": {}}
     failure = None
     for phase in GRAPH_PHASES:
         timing = method_dir(ctx.root) / f"graph_build_{phase}.time"
         timing.unlink(missing_ok=True)
         started = time.time()
+        stream = streamed_dump(link, source) if compressed and phase == "load" else contextlib.nullcontext()
         try:
-            ctx.run_cmd(["/usr/bin/time", "-v", "-o", timing, env_python(ctx.cfg), "-c", LOAD_GRAPH,
-                         graph, GRAPH_TYPE, phase], cwd=code, stamp=True)
+            with stream:
+                ctx.run_cmd(["/usr/bin/time", "-v", "-o", timing, env_python(ctx.cfg), "-c", LOAD_GRAPH,
+                             graph, GRAPH_TYPE, phase], cwd=code, stamp=True)
         except Exception as e:                                     # recorded, then raised: the step failed
             failure = f"{phase}: {e}"
         result["phases"][phase] = {"seconds": round(time.time() - started, 1),

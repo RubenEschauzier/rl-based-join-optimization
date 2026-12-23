@@ -1,0 +1,82 @@
+diff --git a/scripts/train.py b/scripts/train.py
+index db2c02a..9ee19bf 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -337,18 +337,8 @@ def prepare_bipartite_graph(graph_to_sample, full_graph, query_batch, neighbor_s
+         bipartite_graph.original_num_relations = full_bipartite_graph.original_num_relations
+         bipartite_graph.original_num_nodes = full_bipartite_graph.original_num_nodes
+ 
+-        # TODO: in make_bipartite_graph schreiben
+-        min_relation_index = offset # inclusive
+-        max_relation_index = offset + full_bipartite_graph.original_num_relations # exclusive
+-        mapped_relation_indices = bipartite_graph_gloal_to_local[min_relation_index:max_relation_index] 
+-
+-
+-        min_entity_index = 0 # inclusive
+-        max_entity_index = full_bipartite_graph.original_num_nodes # exclusive
+-        mapped_entity_indices = bipartite_graph_gloal_to_local[min_entity_index:max_entity_index]
+-
+-        bipartite_graph.mapped_relation_indices = mapped_relation_indices
+-        bipartite_graph.mapped_entity_indices = mapped_entity_indices
++        # pipeline: their mapped_relation_indices / mapped_entity_indices (slices of the global -> local array over
++        # every relation and entity, 2.9 GB per batch to the GPU on WDBench) are left out: nothing reads them
+         bipartite_graph = compute_rwpe(bipartite_graph, walk_length, role_aware=role_aware)
+         bipartite_graph = bipartite_graph.to(device)
+ 
+diff --git a/scripts/utils/data_helper.py b/scripts/utils/data_helper.py
+index f149705..c1891f6 100644
+--- a/scripts/utils/data_helper.py
++++ b/scripts/utils/data_helper.py
+@@ -719,6 +719,13 @@ def get_or_build_factor_store(dataset, dataset_name):
+     if not (meta_path.exists() and json.loads(meta_path.read_text()).get("version") == FACTOR_STORE_VERSION):
+         logger.info(f"Writing factor graph of {dataset_name} to {store}...")
+         build_factor_store(dataset, store)
++    # pipeline: FICE_FACTOR_STORE_DIR holds a copy of the store on faster storage (tmpfs), under the same name
++    copy = os.environ.get("FICE_FACTOR_STORE_DIR")
++    if copy:
++        copy = Path(copy) / store.name
++        if (copy / "meta.json").read_text() != meta_path.read_text():
++            raise ValueError(f"{copy} is not a copy of {store}")
++        store = copy
+     logger.info(f"Memory-mapping factor graph from {store}")
+     graph = load_factor_store(store)
+     _LOADED_FACTOR_GRAPHS[dataset_name] = graph
+diff --git a/scripts/utils/neighborhood_sampler.py b/scripts/utils/neighborhood_sampler.py
+index e4bef00..f985b80 100644
+--- a/scripts/utils/neighborhood_sampler.py
++++ b/scripts/utils/neighborhood_sampler.py
+@@ -10,6 +10,22 @@ except Exception:
+     HAS_PYG_SAMPLER = False
+ 
+ 
++class GlobalToLocal:
++    """pipeline: their global -> local id array, looked up in the sampled ids instead of stored for every node.
++
++    They fill one int64 per node of the full graph for every batch (13 GB on WDBench) to look up a few hundred ids.
++    Same answers for every id >= 0: the local id, or -1 if it was not sampled. Negative ids (unbound terms) give -1;
++    their array wrapped around there, and every caller masks those entries."""
++
++    def __init__(self, n_id: torch.Tensor):
++        self.ids, self.local = n_id.detach().cpu().sort()
++
++    def __getitem__(self, ids):
++        ids = torch.as_tensor(ids, dtype=torch.long)
++        at = torch.searchsorted(self.ids, ids).clamp(max=self.ids.numel() - 1)
++        return torch.where(self.ids[at] == ids, self.local[at], -1)
++
++
+ class MultigraphNeighborSampler():
+     def __init__(self, num_neighbors: List[int] = []):
+         self.cache: Dict[str, Union[PYGNeighborSampler, NodeSamplerInput]] = {}
+@@ -73,10 +89,7 @@ class MultigraphNeighborSampler():
+ 
+         # 5) Global->local mapping (global ID -> local [0..N-1])
+         # i.e. which id do all the global ids from the full graph have (if they dont have one, they map to -1)
+-        global_to_local = torch.full((data_graph.num_nodes,), -1, dtype=torch.long, device=n_id.device)
+-        global_to_local[n_id] = torch.arange(n_id.numel(), device=n_id.device)
+-
+-        return sub_data, global_to_local.detach().cpu()
++        return sub_data, GlobalToLocal(n_id)  # pipeline: see GlobalToLocal
+     
+ 
+     def sample(self, full_graph, seeds: torch.Tensor):

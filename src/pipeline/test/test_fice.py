@@ -9,6 +9,7 @@
   - their loader (through the patched registries) reads a toy graph and every exported set of both variants.
 """
 import json
+import shutil
 import subprocess
 import textwrap
 
@@ -359,3 +360,126 @@ def test_resume_continues_the_unfinished_run(tmp_path, monkeypatch):
     assert resumed["epochs"] == whole["epochs"] == 3
     assert resumed["last"] == pytest.approx(whole["last"], rel=1e-5)
     assert resumed["best_val_loss"] == pytest.approx(whole["best_val_loss"], rel=1e-5)
+
+
+@needs_env
+def test_large_graph_batches_match(tmp_path):
+    """fice-large-graph.patch: the batches prepare_batch hands to the model are bit-identical to those without it (only
+    the two unread index arrays are gone), also from a copy of the factor graph files (FICE_FACTOR_STORE_DIR)."""
+    script = f"""
+        import json, os, shutil, sys, torch
+        from types import SimpleNamespace as NS
+        from torch_geometric.data import Batch, Data
+        import train
+        from utils import data_helper as dh
+        from utils.neighborhood_sampler import MultigraphNeighborSampler
+        N, R, T = 5000, 9, 40000
+        g = torch.Generator().manual_seed(0)
+        d = Data(edge_index=torch.randint(0, N, (2, T), generator=g), edge_type=torch.randint(0, R, (T,), generator=g),
+                 num_nodes=N)
+        d.dataset_name = "toy"
+        d.factor_graph = dh.get_or_build_factor_store(d, "toy_kg")
+        config = NS(entity_gnn=NS(source="factor"), relation_gnn=NS(source="factor"), random_walk_pe=0,
+                    GNNNeighborhood=[10, 10, 10, 10])
+        sampler, out = MultigraphNeighborSampler(config.GNNNeighborhood), []
+        for k in range(12):
+            queries = []
+            for _ in range(8):   # 3 patterns; -1 = variable or unknown term, id 0 and the last id included
+                nodes = torch.randint(-1, N, (4,), generator=g)
+                nodes[0], nodes[1] = -1, (0 if k % 2 else N - 1)
+                queries.append(Data(x=torch.zeros(4, 3), edge_index=torch.tensor([[0, 1, 2], [1, 2, 3]]),
+                                    node_embedding_indices=nodes,
+                                    edge_embedding_indices=torch.randint(-1, R, (3,), generator=g)))
+            torch.manual_seed(k)
+            p = train.prepare_batch(d, Batch.from_data_list(queries), config, sampler, train.FICE)
+            graph = {{a: v for a, v in p.entity_graph.to_dict().items() if not a.startswith("mapped_")}}
+            out.append((graph, p.query_batch.to_dict(), p.graph_num_edges, torch.rand(1)))
+        torch.save((out, "mapped_entity_indices" in p.entity_graph), sys.argv[1])
+        store = dh.factor_store_dir("toy_kg")
+        if os.environ.get("FICE_FACTOR_STORE_DIR") is None:
+            shutil.copytree(store, "{tmp_path}/copy/" + store.name, dirs_exist_ok=True)
+    """
+    path = tmp_path / "batches.py"
+    path.write_text(textwrap.dedent(script))
+    results = {}
+    for name, extra, env in (("before", [], {}), ("after", ["fice-large-graph.patch"], {}),
+                             ("copy", ["fice-large-graph.patch"], {"FICE_FACTOR_STORE_DIR": str(tmp_path / "copy")})):
+        code = fice.make_code_copy(tmp_path / f"code_{name}", fice.VARIANTS["fice_censored"] + ["fice-resume.patch"] + extra,
+                                   tmp_path / "data", log=lambda m: None)
+        if name == "copy":           # only the copy can still be read
+            (tmp_path / "data" / "toy_kg" / "processed" / "toy_kg_factor_csc" / "row.npy").unlink()
+        proc = subprocess.run([str(ENV_PYTHON), str(path), str(tmp_path / f"{name}.pt")], cwd=code, text=True,
+                              capture_output=True, env={"PYTHONPATH": f"{code}:{code / 'scripts'}", "WANDB_MODE": "disabled",
+                                                        "CUDA_VISIBLE_DEVICES": "", **env})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        results[name] = tmp_path / f"{name}.pt"
+    out = _in_env(code, f"""
+        import torch
+        def same(a, b):
+            if torch.is_tensor(a):
+                return a.dtype == b.dtype and torch.equal(a, b)
+            if isinstance(a, dict):
+                return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+            if isinstance(a, (list, tuple)):
+                return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+            return a == b
+        (a, had), *others = [torch.load(p, weights_only=False) for p in {[str(p) for p in results.values()]!r}]
+        assert had and all(g["edge_index"].numel() > 0 for g, *_ in a)
+        for b, has in others:
+            assert not has and same(a, b)
+        print("ok")
+    """, tmp_path)
+    assert out.strip() == "ok"
+
+
+@needs_env
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd not installed")
+def test_graph_from_compressed_dump(tmp_path):
+    """Only graph.nt.zst there: fice_graph streams it, with the same graph as from graph.nt; a broken dump fails
+    even when the parse itself saw nothing wrong."""
+    class Ctx:
+        def __init__(self, cfg):
+            self.cfg, self.root, self.log = cfg, cfg["root"], lambda m: None
+
+        def run_cmd(self, cmd, cwd=None, stamp=False):
+            subprocess.run([str(c) for c in cmd], cwd=cwd, check=True, capture_output=True, timeout=120,
+                           env={"PATH": "/usr/bin:/bin", "WANDB_MODE": "disabled", "CUDA_VISIBLE_DEVICES": ""})
+
+    lines = [f"<{E}s{i * 7919 % 30011}> <{E}p{i % 5}> <{E}o{i * 104729 % 20011}> .\n" for i in range(60000)]
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "zst").mkdir()
+    (tmp_path / "cut").mkdir()
+    (tmp_path / "plain" / "g.nt").write_text("".join(lines))
+    packed = tmp_path / "zst" / "g.nt.zst"
+    subprocess.run(["zstd", "-q", str(tmp_path / "plain" / "g.nt"), "-o", str(packed)], check=True)
+    (tmp_path / "cut" / "g.nt.zst").write_bytes(packed.read_bytes() + b"broken")   # fails after whole lines only
+    cfgs = {}
+    for name in ("plain", "zst", "cut"):
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(yaml.safe_dump({"dataset": "Toy", "root": str(tmp_path / f"root_{name}"),
+                                        "graph": {"nt": str(tmp_path / name / "g.nt")},
+                                        "fice": {"variants": ["fice_drop"], "large_graph": True}}))
+        cfg = cfgs[name] = load_config(path)
+        fice.write_pipeline_datasets(cfg)
+        fice.make_code_copy(fice.code_dir(cfg["root"], "fice_drop"), fice.variant_patches(fice.settings(cfg), "fice_drop"),
+                            fice.data_dir(cfg["root"]), log=lambda m: None)
+        if name == "cut":
+            with pytest.raises(RuntimeError, match="zstd failed"):
+                fice.run_graph(Ctx(cfg))
+        else:
+            fice.run_graph(Ctx(cfg))
+            fice.check_graph(Ctx(cfg))
+    a, b = (fice.data_dir(cfgs[n]["root"]) / "toy_kg" / "processed" for n in ("plain", "zst"))
+    for f in ("entity_to_id.json", "relation_to_id.json", "entity_occurrences.json", "relation_occurrences.json",
+              "toy_kg_factor_csc/colptr.npy", "toy_kg_factor_csc/row.npy", "toy_kg_factor_csc/edge_attr.npy"):
+        assert (a / f).read_bytes() == (b / f).read_bytes(), f
+    assert fice.graph_inputs(cfgs["zst"])["size"] == packed.stat().st_size
+    assert not (b.parent / "raw" / "toy_kg.nt").is_symlink()
+
+
+def test_optional_patches_leave_other_configs_alone():
+    """The YAGO markers hold the patch list: it must not change unless a config asks for the optional patches."""
+    s = fice.settings({})
+    assert "large_graph" not in s and fice.variant_patches(s, "fice_drop") == fice.VARIANTS["fice_drop"]
+    s = fice.settings({"fice": {"large_graph": True}})
+    assert fice.variant_patches(s, "fice_drop")[-1] == "fice-large-graph.patch"

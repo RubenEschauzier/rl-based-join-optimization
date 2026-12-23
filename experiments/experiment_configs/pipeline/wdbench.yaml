@@ -57,6 +57,7 @@ methods: [ours, gnce, fice, qlever]
 timeout_s: 60
 
 fice:
+  large_graph: true  # fice-large-graph.patch: no array over all 1.6 B factor graph nodes per batch
   train:
     epochs: 35        # as ours on WDBench; 100 would take weeks (2026-12-23)
     resume: true      # fice-resume.patch: chained 72 h HPC jobs continue the unfinished run
