@@ -37,9 +37,10 @@ from src.local_encoder.graph import open_graph
 from src.local_encoder.hub_rows import R_MAX, hub_rows
 from src.local_encoder.model import LocalHubEncoder
 from src.models.model_instantiator import ModelFactory
-from src.quotient_encoder.data import QuotientExamples
+from src.quotient_encoder.data import GraphDictionary, NumericTerms, QuotientExamples
 from src.quotient_encoder.joint_model import JointQuotientEstimator
 from src.quotient_encoder.model import QuotientFactorEncoder
+from src.random_query_generation.statistics_based_generation.graph import load_graph_dir
 from src.utils.training_utils.training_tracking import TrainSummary
 from src.utils.training_utils.utils import q_error_fn
 
@@ -94,6 +95,13 @@ def build_collates(cfg, encoder):
     hubs = hub_rows(g, min(low, local["D_eval"]), block, r_max)
     train = LocalGraphCollate(g, block, hubs, (low, high), local.get("n_max"), local.get("max_subjects"), r_max)
     return train, LocalGraphCollate(g, block, hubs, (local["D_eval"],) * 2, r_max=r_max)
+
+
+def graph_terms(cfg, encoder):
+    graph = Path(cfg["encoder"].get("local", {}).get("graph", ""))
+    if (graph / "manifest.json").exists():
+        return GraphDictionary(load_graph_dir(graph))
+    return NumericTerms(encoder.predicate_iris, encoder.n_entities)
 
 
 @torch.no_grad()
@@ -171,7 +179,7 @@ def main():
     if args.max_train:
         train_dataset = train_dataset[:args.max_train]
         val_dataset = val_dataset[:max(args.max_train // 5, 50)]
-    ids = dict(predicate_iris=model.encoder.predicate_iris, n_entities=model.encoder.n_entities)
+    ids = dict(terms=graph_terms(cfg, model.encoder))
     examples = QuotientExamples(train_dataset, data["subquery_labels_train"], censored=True, **ids)
     collate_train, collate_val = build_collates(cfg, model.encoder)
     # one example set over the validation split: full queries first, then the sub-queries (the same

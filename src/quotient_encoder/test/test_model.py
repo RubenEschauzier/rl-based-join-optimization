@@ -11,7 +11,7 @@ from torch_geometric.data import Batch, Data
 from src.datastructures.subquery_training import EXACT, RIGHT, censored_l1
 from src.models.model_instantiator import ModelFactory
 from src.quotient_encoder.build import build
-from src.quotient_encoder.data import graph_ids
+from src.quotient_encoder.data import GraphDictionary, NumericTerms, graph_ids
 from src.quotient_encoder.joint_model import JointQuotientEstimator, pattern_pairs
 from src.quotient_encoder.model import QuotientFactorEncoder
 from src.quotient_encoder.test.test_build import _graph
@@ -130,7 +130,7 @@ def test_graph_ids():
     q = SimpleNamespace(term_to_id={"<http://example.com/12>": 0, "?v0": 1, '"lit"': 2},
                         triple_patterns=["<http://example.com/12> <http://example.com/1300> ?v0 .",
                                          '?v0 <http://example.com/77> "lit" .'])
-    node_ids, node_off, pred, pred_off = graph_ids([q], predicate_iris=np.array([77, 1300]), n_entities=100)
+    node_ids, node_off, pred, pred_off = graph_ids([q], NumericTerms(np.array([77, 1300]), n_entities=100))
     assert node_ids.tolist() == [12, -1, -2] and pred.tolist() == [1, 0]
 
 
@@ -202,3 +202,21 @@ def test_transform_moments_matches_per_pair_reference(shuffled):
     coarse, _ = transform_moments(ptr, feat, moments, "coarse")
     assert np.array_equal(coarse[:, 0], moments[:, 0]) and not np.array_equal(coarse, moments)
     assert transform_moments(ptr, feat, moments, "none")[0] is moments
+
+
+def test_graph_dictionary(tmp_path):
+    from src.random_query_generation.statistics_based_generation.graph import load_graph_dir
+    from src.random_query_generation.statistics_based_generation.graph_build import build_graph_dir
+    rng = np.random.default_rng(0)
+    lines = {f'<http://x/s{a}> <http://x/p{b}> {o} .' for a, b, c in rng.integers(0, [300, 5, 300], (600, 3))
+             for o in (f"<http://x/s{c}>", f'"caf\u00e9 {c}"@fr', f'"\\u5F20\\U0001F1E8 {c}"')}
+    (tmp_path / "g.nt").write_text("\n".join(sorted(lines)) + "\n")
+    build_graph_dir(tmp_path / "g.nt", tmp_path / "graph", workers=1)
+    graph = load_graph_dir(tmp_path / "graph")
+    terms = GraphDictionary(graph)
+    assert [terms.entity(graph.iri(e)) for e in range(graph.n_entities)] == list(range(graph.n_entities))
+    assert terms.entity("<http://x/absent>") is None and terms.entity('"\u5f20"') is None
+    escaped = [e for e in range(graph.n_entities) if graph.iri(e).startswith('"\\u5F20')]
+    assert escaped and all(terms.entity(graph.iri(e).replace("\\u5F20\\U0001F1E8", "\u5f20\U0001f1e8")) == e for e in escaped)
+    assert [terms.predicate(graph.predicate_iri(p)) for p in range(5)] == list(range(5))
+    assert terms.predicate("?p") is None

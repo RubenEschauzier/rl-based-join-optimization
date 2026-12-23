@@ -108,7 +108,7 @@ def test_scalar_features_match_e8f(features):
 def _step0_loss(model, dataset, ids, device, indices):
     from torch_geometric.loader import DataLoader
     from src.datastructures.subquery_training import censored_l1
-    from src.quotient_encoder.data import QuotientExamples
+    from src.quotient_encoder.data import NumericTerms, QuotientExamples
     from src.quotient_encoder.pretrain import cardinality
     examples = QuotientExamples(dataset, str(LABELS_VAL), include_full=True, censored=True, **ids)
     batch = next(iter(DataLoader(torch.utils.data.Subset(examples, indices), batch_size=len(indices))))
@@ -118,7 +118,7 @@ def _step0_loss(model, dataset, ids, device, indices):
 
 
 def test_qf_step0_loss_equal(features):
-    from src.quotient_encoder.data import QuotientExamples
+    from src.quotient_encoder.data import NumericTerms, QuotientExamples
     from src.quotient_encoder.pretrain import build_model
     with open(QF_CONFIG) as f:
         cfg = yaml.safe_load(f)
@@ -127,7 +127,7 @@ def test_qf_step0_loss_equal(features):
     torch.manual_seed(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(cfg, device).eval()
-    ids = dict(predicate_iris=model.encoder.predicate_iris, n_entities=model.encoder.n_entities)
+    ids = dict(terms=NumericTerms(model.encoder.predicate_iris, model.encoder.n_entities))
     # the batch: 32 full validation queries and 96 sub-queries, fixed by seed 0
     probe = QuotientExamples(_dataset(E8F_VAL), str(LABELS_VAL), include_full=True, censored=True, **ids)
     rng = np.random.default_rng(0)
