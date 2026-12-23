@@ -13,6 +13,20 @@ from pyrdf2vec.graphs import KG
 
 # pyrdf2vec checks a remote KG's URL with a HEAD request (even with skip_verify); QLever answers HEAD with 405
 pyrdf2vec.utils.validation.is_valid_url = lambda url: True
+_fetch_hops = KG.fetch_hops
+
+
+def _fetch_hops_or_none(self, vertex):
+    """pyrdf2vec takes every vertex name starting with http:// for an IRI, a literal such as a formatter URL
+    ("http://...$1") too; QLever rejects that query (no "results"), where a store accepting it would find no
+    triples. Rejected: no hops, the walk ends there, instead of failing the chunk of 200 roots (WDBench, 12-23)."""
+    try:
+        return _fetch_hops(self, vertex)
+    except KeyError:
+        return []
+
+
+KG.fetch_hops = _fetch_hops_or_none
 from pyrdf2vec.walkers import RandomWalker
 from gensim.models import Word2Vec as GensimWord2Vec
 from gensim.models.callbacks import CallbackAny2Vec
