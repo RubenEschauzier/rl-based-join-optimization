@@ -1,0 +1,63 @@
+#!/bin/bash
+# FICE on WDBench through our pipeline (PIPELINE_SPEC 5.2 / 7), UGent HPC. How to: experiments/hpc/README.md
+#
+# Two stages, two jobs:
+#   STAGE=prepare (default): FICE's env, its graph build (the memory-hungry part, the scaling result), query export.
+#     module swap cluster/gallade        # 940 GiB nodes, no GPU needed
+#     qsub -l nodes=1:ppn=32 -l mem=900gb experiments/hpc/fice.pbs
+#   STAGE=train: both variants (fice_drop, fice_censored), 35 epochs, on a GPU node. Longer than 72 h: submit a chain
+#     (README); each job continues the unfinished run from its last epoch (fice-resume.patch).
+#     module swap cluster/accelgor       # A100 80 GB, 500 GiB nodes
+#     qsub -v STAGE=train -l nodes=1:ppn=48:gpus=1 -l mem=480gb experiments/hpc/fice.pbs
+#
+# Optional -v settings: WORK (default $VSC_SCRATCH_VO_USER/rljo).
+#PBS -N fice_wdbench
+#PBS -l walltime=72:00:00
+#PBS -m abe
+set -euo pipefail
+
+STAGE=${STAGE:-prepare}
+WORK=${WORK:-${VSC_SCRATCH_VO_USER:?no VO scratch: see README step 1}/rljo}
+mkdir -p "$WORK/logs"
+exec > >(tee -a "$WORK/logs/fice_$STAGE.log") 2>&1
+echo "== $(date) job ${PBS_JOBID:-local} stage $STAGE on $(hostname)"
+cd "$WORK/repo"
+
+# uv, installed on first use; it builds FICE's own locked env (fice_setup) and the env that drives the pipeline
+export UV_CACHE_DIR=$WORK/uv/cache UV_PYTHON_INSTALL_DIR=$WORK/uv/python PATH=$WORK/uv/bin:$PATH
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$WORK/uv/bin UV_NO_MODIFY_PATH=1 sh
+PENV=$WORK/uv/pipeline-env
+if [ ! -x "$PENV/bin/python" ]; then
+    uv venv --python 3.12 "$PENV"
+    uv pip install --python "$PENV/bin/python" -r experiments/hpc/pipeline-requirements.txt \
+        --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+fi
+PY=$PENV/bin/python
+C=experiments/experiment_configs/pipeline/wdbench.yaml
+
+# the WDBench dump FICE reads (graph.nt in the config), unpacked once and checked against the VW copy
+NT=data/qlever/qlever_wdbench/input/truthy_direct_properties.nt
+if [ ! -s "$NT" ]; then
+    mkdir -p "$(dirname "$NT")"
+    echo "unpacking the dump (~156 GB)"
+    zstd -d -T8 -q "$WORK/truthy_direct_properties.nt.zst" -o "$NT.part"
+    echo "$(cut -d' ' -f1 "$WORK/nt.md5")  $NT.part" | md5sum -c -
+    mv "$NT.part" "$NT"
+fi
+
+# the shared steps (splits, labels, stats) were done on the VW: accept their markers in this checkout
+$PY experiments/hpc/adopt_markers.py --config $C --old-repo /users/reschauz/hpc_stage/repo
+
+case $STAGE in
+    prepare)
+        $PY -m src.pipeline.prepare --config $C --only fice
+        echo "graph build (time, peak memory): data/pipeline/wdbench/methods/fice/graph_build.json"
+        cat data/pipeline/wdbench/methods/fice/graph_build.json ;;
+    train)
+        external/envs/fice/bin/python -c "import torch, sys; ok = torch.cuda.is_available(); \
+print('cuda', ok, torch.cuda.get_device_name(0) if ok else ''); sys.exit(0 if ok else 1)" \
+            || { echo "no GPU visible to FICE's torch: did you submit on accelgor with gpus=1?"; exit 1; }
+        $PY -m src.pipeline.train --config $C --only fice ;;
+    *) echo "STAGE must be prepare or train"; exit 1 ;;
+esac
+echo "== $(date) stage $STAGE done"

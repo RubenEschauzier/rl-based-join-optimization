@@ -1,0 +1,9 @@
+# Python env that drives the pipeline on the HPC (prepare/train --only fice, adopt_markers.py). CPU torch is enough:
+# the pipeline only imports it; FICE itself trains in its own locked env (external/locks/fice), built by fice_setup.
+# Install with --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match (fice.pbs does).
+numpy==2.5.5
+PyYAML==6.0.5
+requests==2.34.2
+torch==2.8.0+cpu
+torch_geometric==2.6.1
+gymnasium==1.4.0

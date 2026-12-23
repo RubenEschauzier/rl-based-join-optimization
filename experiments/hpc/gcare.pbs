@@ -1,0 +1,36 @@
+#!/bin/bash
+# G-CARE baselines on the WDBench validation split (paper/GCARE_SPEC.md G3-G5), UGent HPC. How to: experiments/hpc/README.md
+#
+#   module swap cluster/skiddo
+#   qsub experiments/hpc/gcare.pbs                    # cset, wj, jsub
+#   qsub -v EST=sumrdf experiments/hpc/gcare.pbs      # afterwards: SumRDF (its summary build may take very long)
+#
+# Resubmitting continues where the last job stopped. Never run two of these jobs at once (they share one report).
+# Optional -v settings: WORK (default $VSC_SCRATCH_VO_USER/rljo), BOOST_MODULE, WORKERS (8), TIMEOUT_MS (10000).
+#PBS -N gcare_wdbench
+#PBS -l nodes=1:ppn=16
+#PBS -l mem=600gb
+#PBS -l walltime=72:00:00
+#PBS -m abe
+set -euo pipefail
+
+WORK=${WORK:-${VSC_SCRATCH_VO_USER:?no VO scratch: see README step 1}/rljo}
+mkdir -p "$WORK/logs"
+exec > >(tee -a "$WORK/logs/gcare_${EST:-main}.log") 2>&1
+echo "== $(date) job ${PBS_JOBID:-local} on $(hostname)"
+cd "$WORK/repo"
+
+# compiler + Boost (G-CARE links boost_program_options); check the name with `module avail Boost`
+module load "${BOOST_MODULE:-Boost/1.83.0-GCC-13.2.0}"
+
+# uv (Python, numpy, CMake) in the work dir, installed on first use
+export UV_CACHE_DIR=$WORK/uv/cache UV_PYTHON_INSTALL_DIR=$WORK/uv/python PATH=$WORK/uv/bin:$PATH
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=$WORK/uv/bin UV_NO_MODIFY_PATH=1 sh
+
+R=data/pipeline/wdbench
+uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyyaml==6.0.5 --with "cmake>=3.27" \
+    python paper/scripts/gcare_eval.py \
+    --cache "$WORK/gcare_graph" --split-raw $R/splits/dataset_val/raw --labels $R/labels/subquery_labels_val.json \
+    --type-predicate '<http://www.wikidata.org/prop/direct/P31>' --out "$WORK/gcare_out" \
+    --estimators "${EST:-cset,wj,jsub}" --workers "${WORKERS:-8}" --timeout-ms "${TIMEOUT_MS:-10000}" --cmake cmake
+echo "== $(date) done; results in $WORK/gcare_out/report.json"
