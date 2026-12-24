@@ -6,6 +6,11 @@
 #   dockerfiles/gpulab/submit_fice_wdbench.sh prepare    2. FICE's graph, once; no GPU, took 2.6 h (CLUSTER_ID=any: any free node)
 #   dockerfiles/gpulab/submit_fice_wdbench.sh train      3. H200: fice_drop, then fice_censored
 #   DRY_RUN=1 ... prints the job, submits nothing.
+# Other resources: CLUSTER_ID, CPUS, CPU_MEMORY_GB, MIN_DURATION, MAX_DURATION. The cluster needs /project_ghent.
+#   CLUSTER_ID=13 ... train    RTX PRO 6000 (96 GB), 503 GB RAM: STORE=scratch by default there
+#   STORE=tmpfs|scratch        where train copies the factor graph: memory, or the node's local disk (/project_scratch,
+#                              kept after the job: remove /project_scratch/fice_store when training is finished)
+# Only ever one train job, queued ones included: they write to the same run folders.
 #
 # Everything lives in /project_ghent/fice_wdbench (~250 GB). Logs: logs/fice_prepare.log, logs/fice_train.log there.
 # Results: repo/data/pipeline/wdbench/methods/fice/{graph_build.json,trained.json,runs/}. There is no backup.
@@ -23,8 +28,9 @@
 # If a job is halted, GPULab queues it again; if it fails or hits MAX_DURATION, submit the same step again: it
 # continues (prepare: finished steps are skipped, train: from the last full epoch).
 #
-# Memory (estimates, scaled from YAGO and from a sample of WDBench's terms): prepare ~190 GB; train ~170 GB, plus 133 GB
-# of factor graph in the tmpfs, which GPULab counts on top of cpuMemoryGb.
+# Memory: cpuMemoryGb is the limit for everything, the tmpfs included (12-23: killed at the limit while loading).
+# prepare peaked at 154 GB. train, estimated: ~200-230 GB for FICE (entity maps, held during training, and the graph),
+# plus 133 GB of factor graph in the tmpfs, plus growth during training (3.5 GB/day on YAGO).
 set -euo pipefail
 
 STAGE=${1:?copy, prepare or train}
@@ -37,7 +43,7 @@ cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUS
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
 RUN=/project_ghent/fice_wdbench/repo/dockerfiles/gpulab/run_fice_wdbench.sh
 
-gpus=0; restartable=true; tmpfs=""
+gpus=0; restartable=true; storage=""; environment="{}"
 command_json="[\"bash\", \"$RUN\", \"$STAGE\"]"
 case $STAGE in
     copy)
@@ -46,8 +52,18 @@ case $STAGE in
     prepare)
         cpus=8; memory=260; duration="1 day" ;;
     train)
-        gpus=1; cpus=8; memory=240; duration="2 weeks"
-        tmpfs=', {"hostPath": "tmpfs", "containerPath": "/store", "sizeGb": 150}' ;;
+        gpus=1; cpus=8; memory=450; duration="2 weeks"
+        [[ $CLUSTER_ID == 13 ]] && STORE="${STORE:-scratch}" || STORE="${STORE:-tmpfs}"
+        case $STORE in
+            tmpfs) storage=', {"hostPath": "tmpfs", "containerPath": "/store", "sizeGb": 150}' ;;
+            scratch)
+                memory=320
+                storage=', {"hostPath": "/project_scratch", "containerPath": "/project_scratch"}'
+                environment='{"STORE_DIR": "/project_scratch/fice_store"}'
+                # exec: the run script has to receive GPULab's halt signal itself
+                command_json="[\"bash\", \"-c\", \"df -h /project_scratch && mkdir -p /project_scratch/fice_store && exec bash $RUN train\"]" ;;
+            *) echo "STORE must be tmpfs or scratch" >&2; exit 1 ;;
+        esac ;;
     *) echo "stage must be copy, prepare or train" >&2; exit 1 ;;
 esac
 
@@ -59,9 +75,9 @@ job_json=$(cat <<EOF
     "docker": {
       "image": "${IMAGE}",
       "command": ${command_json},
-      "environment": {},
+      "environment": ${environment},
       "portMappings": [],
-      "storage": [{"hostPath": "/project_ghent", "containerPath": "/project_ghent"}${tmpfs}]
+      "storage": [{"hostPath": "/project_ghent", "containerPath": "/project_ghent"}${storage}]
     },
     "resources": {
       ${cluster_json}

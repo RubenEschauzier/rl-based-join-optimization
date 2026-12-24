@@ -45,6 +45,6 @@ training:
   num_workers: 1
   output_root: /users/reschauz/rl-based-join-optimization/data/pipeline/wdbench/methods/ours/ablations
   seed: 0
-  subquery_fraction: 0.35
+  subquery_fraction: 1.0     # all sub-queries every epoch (user, 2026-12-24)
   subquery_val_examples: 20000
   weight_decay: 0.0

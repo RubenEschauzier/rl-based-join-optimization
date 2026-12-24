@@ -1,0 +1,89 @@
+# WDBench with BGPgen as the generator (PIPELINE_SPEC section 10, EVALUATION_PLAN E5): equal to wdbench.yaml except
+# root and generate. BGPgen holds the whole graph in memory (> 28 GB on 1.26B triples, .214 2026-12-24), so generate
+# runs as a GPULab CPU job (dockerfiles/gpulab/submit_bgpgen_wdbench.sh); everything after it on the VW as for wdbench.yaml.
+dataset: wdbench
+root: data/pipeline/wdbench_bgpgen
+
+graph:
+  nt: data/qlever/qlever_wdbench/input/truthy_direct_properties.nt   # the dump the QLever index was built from
+  qlever_index: data/qlever/qlever_wdbench
+  cache: data/statistics_based_generation/wdbench   # the generator's streaming graph/ (on .224: ~/wdbench_build/data/wdbench_stream)
+  # WDBench QLever on 5 nodes, 15 instances each (ports 7013-7014 = big lane, 3500 MB): qlever_wdbench.env
+  endpoints: [http://10.2.32.214:7000, http://10.2.32.214:7001, http://10.2.32.214:7002, http://10.2.32.214:7003,
+              http://10.2.32.214:7004, http://10.2.32.214:7005, http://10.2.32.214:7006, http://10.2.32.214:7007,
+              http://10.2.32.214:7008, http://10.2.32.214:7009, http://10.2.32.214:7010, http://10.2.32.214:7011,
+              http://10.2.32.214:7012, http://10.2.32.214:7013, http://10.2.32.214:7014,
+              http://10.2.32.216:7000, http://10.2.32.216:7001, http://10.2.32.216:7002, http://10.2.32.216:7003,
+              http://10.2.32.216:7004, http://10.2.32.216:7005, http://10.2.32.216:7006, http://10.2.32.216:7007,
+              http://10.2.32.216:7008, http://10.2.32.216:7009, http://10.2.32.216:7010, http://10.2.32.216:7011,
+              http://10.2.32.216:7012, http://10.2.32.216:7013, http://10.2.32.216:7014,
+              http://10.2.32.225:7000, http://10.2.32.225:7001, http://10.2.32.225:7002, http://10.2.32.225:7003,
+              http://10.2.32.225:7004, http://10.2.32.225:7005, http://10.2.32.225:7006, http://10.2.32.225:7007,
+              http://10.2.32.225:7008, http://10.2.32.225:7009, http://10.2.32.225:7010, http://10.2.32.225:7011,
+              http://10.2.32.225:7012, http://10.2.32.225:7013, http://10.2.32.225:7014,
+              http://10.2.32.226:7000, http://10.2.32.226:7001, http://10.2.32.226:7002, http://10.2.32.226:7003,
+              http://10.2.32.226:7004, http://10.2.32.226:7005, http://10.2.32.226:7006, http://10.2.32.226:7007,
+              http://10.2.32.226:7008, http://10.2.32.226:7009, http://10.2.32.226:7010, http://10.2.32.226:7011,
+              http://10.2.32.226:7012, http://10.2.32.226:7013, http://10.2.32.226:7014,
+              http://10.2.32.227:7000, http://10.2.32.227:7001, http://10.2.32.227:7002, http://10.2.32.227:7003,
+              http://10.2.32.227:7004, http://10.2.32.227:7005, http://10.2.32.227:7006, http://10.2.32.227:7007,
+              http://10.2.32.227:7008, http://10.2.32.227:7009, http://10.2.32.227:7010, http://10.2.32.227:7011,
+              http://10.2.32.227:7012, http://10.2.32.227:7013, http://10.2.32.227:7014]
+
+generate:                                          # PIPELINE_SPEC section 10: their sampler, FICE's eight shapes
+  kind: bgpgen
+  shapes: [star, path, cycle, diamond, flower, snowflake, binary_tree, path_star_ends]
+  per_shape: 21000   # main workload ~20.1k kept per shape (train 128,670 + val 16,224 at 0.8/0.1); ~5% over BGPgen's budget
+
+bgpgen:
+  threads: 32        # -j; the GPULab job's CPUs (BGPgen's default, all cores, sees the whole host)
+
+splits:                                            # as YAGO
+  heldout_templates: 0
+  val: 0.1
+  test: generated
+  seed: 0
+
+external_test:                                     # PIPELINE_SPEC section 9: 314 queries
+  - name: wdbench_multiple_bgps
+    source: external/wdbench/Queries/multiple_bgps.txt
+    min_patterns: 3
+    drop_variable_predicates: true
+    count_timeout_s: 300
+
+labels:
+  subquery_timeout_s: 15
+
+stats:                                             # P2860 (252M triples) needs > 3.5 GB for COUNT/SELECT DISTINCT
+  big_endpoint: http://10.2.32.214:7015            # docker qlever_big_stats on .214: -m 12000M, -s 600s, cores 0,16
+
+methods: [ours, gnce, fice, qlever]
+timeout_s: 60
+
+fice:
+  large_graph: true  # fice-large-graph.patch: no array over all 1.6 B factor graph nodes per batch
+  train:
+    epochs: 35        # as ours on WDBench; 100 would take weeks (2026-12-23)
+    resume: true      # fice-resume.patch: chained 72 h HPC jobs continue the unfinished run
+
+gnce:
+  rdf2vec:
+    walker: streaming   # their generate_embeddings.py runs out of memory here (12-18): gnce_walks.py, same settings
+    inductive: true     # E4b (12-23): also GNCE as deployed, Word2Vec on the training constants' walks only, both variants
+    # .214 left out: its disk was busy with the HPC dump copy (12-23)
+    endpoints: [http://10.2.32.216:7000, http://10.2.32.216:7001, http://10.2.32.216:7002, http://10.2.32.216:7003,
+                http://10.2.32.216:7004, http://10.2.32.216:7005, http://10.2.32.216:7006, http://10.2.32.216:7007,
+                http://10.2.32.216:7008, http://10.2.32.216:7009, http://10.2.32.216:7010, http://10.2.32.216:7011,
+                http://10.2.32.216:7012, http://10.2.32.216:7013, http://10.2.32.216:7014,
+                http://10.2.32.225:7000, http://10.2.32.225:7001, http://10.2.32.225:7002, http://10.2.32.225:7003,
+                http://10.2.32.225:7004, http://10.2.32.225:7005, http://10.2.32.225:7006, http://10.2.32.225:7007,
+                http://10.2.32.225:7008, http://10.2.32.225:7009, http://10.2.32.225:7010, http://10.2.32.225:7011,
+                http://10.2.32.225:7012, http://10.2.32.225:7013, http://10.2.32.225:7014,
+                http://10.2.32.226:7000, http://10.2.32.226:7001, http://10.2.32.226:7002, http://10.2.32.226:7003,
+                http://10.2.32.226:7004, http://10.2.32.226:7005, http://10.2.32.226:7006, http://10.2.32.226:7007,
+                http://10.2.32.226:7008, http://10.2.32.226:7009, http://10.2.32.226:7010, http://10.2.32.226:7011,
+                http://10.2.32.226:7012, http://10.2.32.226:7013, http://10.2.32.226:7014,
+                http://10.2.32.227:7000, http://10.2.32.227:7001, http://10.2.32.227:7002, http://10.2.32.227:7003,
+                http://10.2.32.227:7004, http://10.2.32.227:7005, http://10.2.32.227:7006, http://10.2.32.227:7007,
+                http://10.2.32.227:7008, http://10.2.32.227:7009, http://10.2.32.227:7010, http://10.2.32.227:7011,
+                http://10.2.32.227:7012, http://10.2.32.227:7013, http://10.2.32.227:7014]

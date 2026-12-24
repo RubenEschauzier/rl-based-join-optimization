@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Seeds of our WDBench model inside one GPULab job, one GPU per seed. Submitted by submit_seeds_wdbench.sh, which
+# explains the steps.
+#   run_seeds_wdbench.sh BUDGET "SEEDS"     e.g. run_seeds_wdbench.sh 10k "1 2 3 4"
+# Each seed trains qf_hcs_<BUDGET>_local_codes_wdbench.yaml with training.seed = the seed, everything else unchanged.
+# A seed whose run already has all epochs is skipped; an unfinished one continues from its last full epoch.
+set -euo pipefail
+
+BUDGET=${1:?budget, e.g. 10k}
+SEEDS=${2:?seeds, e.g. "1 2 3 4"}
+WORK=${WORK:-/project_ghent/ours_wdbench}
+STORE_DIR=${STORE_DIR:-/store}               # the job's tmpfs, or the node's local disk (STORE=scratch)
+TRAINER_REPO=/users/reschauz/rl-based-join-optimization   # the paths in the configs
+mkdir -p "$WORK/logs" "$WORK/configs" "$WORK/runs"
+exec > >(tee -a "$WORK/logs/seeds_${BUDGET}.log") 2>&1
+echo "== $(date) job ${GPULAB_JOB_ID:-local} budget $BUDGET seeds $SEEDS on $(hostname)"
+cd "$WORK/repo"
+
+PIDS=()
+# GPULab halts a job with SIGUSR1 and queues it again if it answers with exit code 123 within 15 s. Every seed
+# continues from its last full epoch in the next job.
+halt() {
+    echo "== $(date) halted by GPULab"
+    for p in "${PIDS[@]}"; do pkill -TERM -s "$p" || true; done
+    exit 123
+}
+trap halt USR1
+
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+export UV_CACHE_DIR=/tmp/uv-cache UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR=$WORK/uv/python PATH=$WORK/uv/bin:$PATH
+command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$WORK/uv/bin" UV_NO_MODIFY_PATH=1 sh
+TENV=$WORK/uv/train-env
+if [ ! -e "$TENV/complete" ]; then
+    uv venv --clear --python 3.10 "$TENV"
+    uv pip install --python "$TENV/bin/python" -r experiments/hpc/train-requirements.txt \
+        --extra-index-url https://download.pytorch.org/whl/cu121 --index-strategy unsafe-best-match
+    touch "$TENV/complete"
+fi
+PY=$TENV/bin/python
+export PYTHONUNBUFFERED=1 PYTHONPATH=.
+nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+$PY -c "import torch; n = torch.cuda.device_count(); print(n, 'GPUs'); [torch.ones(1, device=f'cuda:{i}') for i in range(n)]"
+
+# The local graph is read at random places all the time: from memory or local disk, not over NFS.
+GRAPH=$WORK/repo/data/statistics_based_generation/wdbench/graph
+if [ ! -e "$STORE_DIR/graph/manifest.json" ]; then
+    echo "$(date) copying $(du -sh "$GRAPH" | cut -f1) graph to $STORE_DIR"
+    rm -rf "$STORE_DIR/graph.partial"; cp -r "$GRAPH" "$STORE_DIR/graph.partial"; mv "$STORE_DIR/graph.partial" "$STORE_DIR/graph"
+    echo "$(date) copied"
+fi
+
+BASE=experiments/experiment_configs/quotient_encoder/qf_hcs_${BUDGET}_local_codes_wdbench.yaml
+VAL_GRAPHS=$STORE_DIR/val_graphs_$BUDGET     # shared by the seeds of this job: seed one builds it, the others wait
+seed_config() {   # SEED -> path of its config: the base config with this job's paths, the seed and its own run name
+    $PY - "$BASE" "$1" "$WORK/configs/qf_hcs_${BUDGET}_seed$1.yaml" <<PYTHON
+import sys, yaml
+base, seed, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+fix = lambda v: v.replace("$TRAINER_REPO", "$WORK/repo") if isinstance(v, str) else v
+walk = lambda d: {k: walk(v) if isinstance(v, dict) else fix(v) for k, v in d.items()}
+cfg = walk(yaml.safe_load(open(base)))
+cfg["encoder"]["local"]["graph"] = "$STORE_DIR/graph"
+cfg["encoder"]["local"]["val_graphs"] = "$VAL_GRAPHS"
+cfg["training"]["seed"] = seed
+cfg["training"]["name"] = f"{cfg['training']['name']}_seed{seed}"
+cfg["training"]["output_root"] = "$WORK/runs"
+yaml.safe_dump(cfg, open(out, "w"), sort_keys=False)
+print(out)
+PYTHON
+}
+latest_run() { ls -dt "$WORK/runs/qf_hcs_${BUDGET}_local_codes_wdbench_seed$1"-* 2>/dev/null | head -1; }
+epochs_done() { [ -f "$1/train_progress.json" ] && $PY -c "import json,sys; print(len(json.load(open(sys.argv[1]))['val_loss']))" "$1/train_progress.json" || echo 0; }
+N_EPOCH=$($PY -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['training']['n_epoch'])" "$BASE")
+
+gpu=0; first=1
+for seed in $SEEDS; do
+    cfg=$(seed_config "$seed")
+    run=$(latest_run "$seed"); done_epochs=0; [ -n "$run" ] && done_epochs=$(epochs_done "$run")
+    if [ "$done_epochs" -ge "$N_EPOCH" ]; then echo "seed $seed: $run has all $N_EPOCH epochs, skipped"; continue; fi
+    args=(--config "$cfg"); [ "$done_epochs" -gt 0 ] && args+=(--resume "$run")
+    if [ $first -eq 0 ]; then
+        # graphs.json is written last, once the validation graphs are complete; if the seed building them dies
+        # first, this seed builds them instead. Short sleeps: bash runs the halt trap only between commands.
+        until [ -f "$VAL_GRAPHS/graphs.json" ] || ! kill -0 "$builder" 2>/dev/null; do sleep 10 & wait $!; done
+    fi
+    builder_next=$([ -f "$VAL_GRAPHS/graphs.json" ] && echo "${builder:-}" || echo new)
+    echo "$(date) seed $seed on GPU $gpu: ${args[*]}"
+    CUDA_VISIBLE_DEVICES=$gpu setsid "$PY" -m src.quotient_encoder.pretrain "${args[@]}" \
+        > "$WORK/logs/train_${BUDGET}_seed${seed}.log" 2>&1 &
+    PIDS+=($!); gpu=$((gpu + 1)); first=0
+    [ "$builder_next" = new ] && builder=$!
+done
+code=0
+for p in "${PIDS[@]}"; do wait "$p" || code=$?; done
+echo "== $(date) budget $BUDGET seeds $SEEDS done, exit $code"
+exit $code
