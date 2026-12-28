@@ -12,6 +12,9 @@ Patches (external/patches/, in this order), none touches an estimator:
 - gcare-timeout.patch: the per-repetition timeout from GCARE_TIMEOUT_MS (theirs: hardcoded 5 minutes).
 - gcare-fast-poll.patch: the parent polls the child every 1 ms instead of 0.1 s. Their poll made each repetition
   take at least 0.1 s of wall time whatever the estimator's own time (which the child measures; unchanged).
+- gcare-shard-workers.patch: with GCARE_SHARD_WORKERS=n one process loads graph and summary once (in huge pages, so
+  the fork per repetition is cheap) and forks a worker per shard directory. Without it: their loop. Same estimates
+  (YAGO, 2026-12-28: 96 of 96 identical to the unpatched run).
 
 Build: their CMakeLists asks for CMake 2.8, which CMake 4 refuses; `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` instead of a
 patch. CMake comes from PyPI through uv unless `gcare.cmake` names another.
@@ -49,7 +52,8 @@ from src.pipeline.patching import apply_patch
 SUBMODULE = REPO / "external" / "gcare"
 PATCHES = REPO / "external" / "patches"
 PINNED = "d603d2b"                      # yspark-dblab/gcare master, 2022-10-31
-PATCH_ORDER = ["gcare-private-shm.patch", "gcare-timeout.patch", "gcare-fast-poll.patch"]
+PATCH_ORDER = ["gcare-private-shm.patch", "gcare-timeout.patch", "gcare-fast-poll.patch",
+               "gcare-shard-workers.patch"]
 
 # estimator -> binary; summaries run once, samplers `reps` times (GNCE's protocol)
 ESTIMATORS = {"cset": "gcare_graph", "sumrdf": "gcare_graph", "impr": "gcare_graph", "wj": "gcare_graph",

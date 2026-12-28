@@ -1,0 +1,101 @@
+diff --git a/src/data_graph.cc b/src/data_graph.cc
+index 5d2b514..b61c962 100755
+--- a/src/data_graph.cc
++++ b/src/data_graph.cc
+@@ -341,7 +341,11 @@ void DataGraph::ReadBinary(const char* filename) {
+ 	fclose(fp);
+ 
+ 	FILE* f = fopen(fname.c_str(), "r");
+-	char* buffer = new char[encode_size];
++	// patched (gcare-shard-workers): huge pages, because every repetition forks this process and copies its page table
++	void* aligned = nullptr;
++	if (posix_memalign(&aligned, 2 << 20, encode_size) != 0) throw std::bad_alloc();
++	madvise(aligned, encode_size, MADV_HUGEPAGE);
++	char* buffer = (char*) aligned;
+ 	fread(buffer, 1, encode_size, f);
+ 	fclose(f);
+ 	char* orig = buffer;
+diff --git a/src/main.cc b/src/main.cc
+index 6a0d0d9..661b1fe 100755
+--- a/src/main.cc
++++ b/src/main.cc
+@@ -11,6 +11,9 @@
+ #include <sys/ipc.h> 
+ #include <sys/shm.h> 
+ #include <sys/wait.h>
++#include <sys/resource.h>
++#include <algorithm>
++#include <map>
+ #include <chrono>
+ 
+ #ifdef RELATION
+@@ -143,6 +146,53 @@ int main(int argc, char** argv) {
+     double timeout_ms = 5 * 60 * 1000.0;
+     if (getenv("GCARE_TIMEOUT_MS") != nullptr) timeout_ms = std::stod(string(getenv("GCARE_TIMEOUT_MS")));
+     namespace fs = std::experimental::filesystem;
++    // patched (gcare-shard-workers): with GCARE_SHARD_WORKERS=n, --input is a directory of shard directories and
++    // --output a directory. The graph and summary are loaded once; one forked child per shard, n at a time, runs the
++    // unchanged loop below on that shard, writing <output>/<shard>.txt(.err) and then <shard>.done. Shards with a
++    // .done file are skipped.
++    string done_fn;
++    auto shard_start = Clock::now();
++    if (getenv("GCARE_SHARD_WORKERS") != nullptr) {
++      int max_workers = std::max(1, std::stoi(string(getenv("GCARE_SHARD_WORKERS"))));
++      vector<string> shards;
++      for (auto& d : fs::directory_iterator(input_str))
++        if (fs::is_directory(d.path())) shards.push_back(d.path().filename().string());
++      std::sort(shards.begin(), shards.end());
++      std::map<int, string> running;
++      auto reap = [&]() {
++        int status = 0;
++        int pid = wait(&status);
++        if (running.count(pid) == 0) return;
++        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++          std::ofstream f(output_str + "/" + running[pid] + ".done");
++          f << "{\"error\": \"" << (WIFSIGNALED(status) ? "signal " + to_string(WTERMSIG(status))
++                                                       : "exit " + to_string(WEXITSTATUS(status))) << "\"}";
++        }
++        running.erase(pid);
++      };
++      bool child = false;
++      for (auto& shard : shards) {
++        if (fs::exists(output_str + "/" + shard + ".done")) continue;
++        while ((int) running.size() >= max_workers) reap();
++        std::cout.flush();
++        int pid = fork();
++        if (pid < 0) { perror("fork"); return -1; }
++        if (pid == 0) {
++          child = true;
++          shard_start = Clock::now();
++          done_fn = output_str + "/" + shard + ".done";
++          input_str = input_str + "/" + shard;
++          output_str = output_str + "/" + shard + ".txt";
++          if (freopen((output_str + ".log").c_str(), "w", stdout) == nullptr) return -1;
++          break;
++        }
++        running[pid] = shard;
++      }
++      if (!child) {
++        while (!running.empty()) reap();
++        return 0;
++      }
++    }
+     std::fstream fout;
+     string output_fn = output_str; 
+     fout.open(output_fn.c_str(), std::fstream::out);
+@@ -238,6 +288,15 @@ int main(int argc, char** argv) {
+     shmctl(shmid,IPC_RMID,NULL); 
+     fout.close();
+     err_fout.close();
++    if (!done_fn.empty()) {
++      struct rusage self;
++      getrusage(RUSAGE_SELF, &self);
++      std::ofstream f(done_fn + ".tmp");
++      f << "{\"wall_s\": " << (double) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - shard_start).count() / 1000
++        << ", \"peak_rss_gb\": " << (double) self.ru_maxrss / 1048576 << "}";
++      f.close();
++      fs::rename(done_fn + ".tmp", done_fn);
++    }
+   }
+   return 0;
+ }
