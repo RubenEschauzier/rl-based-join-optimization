@@ -1,0 +1,27 @@
+# YAGO (58,276,868 distinct triples) with BGPgen as the generator (PIPELINE_SPEC section 10, EVALUATION_PLAN E5). Only
+# generate is set up: it runs as a GPULab CPU job (dockerfiles/gpulab/submit_bgpgen.sh). The counterpart from our
+# generator is yago.yaml. Before prepare: add graph.endpoints and the methods' settings, as in yago.yaml.
+dataset: yago
+root: data/pipeline/yago_bgpgen
+
+graph:
+  nt: data/qlever/qlever_yago/yago.nt              # the graph the QLever endpoints serve
+  cache: data/statistics_based_generation/yago
+
+generate:                                          # PIPELINE_SPEC section 10: their sampler, FICE's eight shapes
+  kind: bgpgen
+  shapes: [star, path, diamond, flower, snowflake, binary_tree, path_star_ends, cycle]   # cycle last: a shape without queries stops the run
+  per_shape: 10000   # yago.yaml has 46,275 training queries. BGPgen finds only 37 cycles (12-28), so seven shapes have to
+                     # give them: ~8.3k kept per shape for an 80% train split, the rest is margin for its counting budget
+
+bgpgen:
+  threads: 16        # -j; the GPULab job's CPUs (BGPgen's default, all cores, sees the whole host)
+
+splits:                                            # as yago.yaml
+  heldout_templates: 0
+  val: 0.1
+  test: generated
+  seed: 0
+
+labels:
+  subquery_timeout_s: 15

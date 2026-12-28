@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# BGPgen's WDBench workload inside a GPULab CPU job (wdbench_bgpgen.yaml, generate only). Submitted by
-# submit_bgpgen_wdbench.sh, which explains the steps. Finished shapes are skipped, so a new job continues.
+# BGPgen's workload inside a GPULab CPU job (generate only): WDBench by default, submitted by submit_bgpgen_wdbench.sh;
+# WatDiv or YAGO with the variables submit_bgpgen.sh sets. Those scripts explain the steps.
+# Finished shapes are skipped, so a new job continues.
 set -euo pipefail
 
 WORK=${WORK:-/project_ghent/bgpgen_wdbench}
 CONFIG=${CONFIG:-experiments/experiment_configs/pipeline/wdbench_bgpgen.yaml}
 DUMP=${DUMP:-/project_ghent/fice_wdbench/repo/data/qlever/qlever_wdbench/input/truthy_direct_properties.nt.zst}
 NT_DIR=${NT_DIR:-/project_scratch/bgpgen_store}   # BGPgen maps the file: unpacked, on the node's local disk
-NT_BYTES=156232256541                             # the dump on .214 the QLever index was built from
+NT_BYTES=${NT_BYTES:-156232256541}                # the dump on .214 the QLever index was built from
+LINK=${LINK:-data/qlever/qlever_wdbench/input/truthy_direct_properties.nt}   # graph.nt of the config
+ROOT=${ROOT:-data/pipeline/wdbench_bgpgen}        # root of the config
 mkdir -p "$WORK/logs"
 exec > >(tee -a "$WORK/logs/bgpgen_generate.log") 2>&1
 echo "== $(date) job ${GPULAB_JOB_ID:-local} on $(hostname), $(nproc) cpus visible"
@@ -43,11 +46,11 @@ PY=$PENV/bin/python
 export PYTHONUNBUFFERED=1
 
 # The N-Triples file, unpacked once per node (a job on another node unpacks again)
-NT=$NT_DIR/truthy_direct_properties.nt
+NT=$NT_DIR/$(basename "$LINK")
 mkdir -p "$NT_DIR"
 df -h "$NT_DIR"
 if [ ! -e "$NT.done" ]; then
-    [ -r "$DUMP" ] || { echo "no dump at $DUMP (see submit_bgpgen_wdbench.sh)"; exit 1; }
+    [ -r "$DUMP" ] || { echo "no dump at $DUMP (see the submit script)"; exit 1; }
     echo "$(date) unpacking $DUMP to $NT"
     run zstd -d -q -f -T0 "$DUMP" -o "$NT.partial"
     size=$(stat -c %s "$NT.partial")
@@ -56,13 +59,11 @@ if [ ! -e "$NT.done" ]; then
     touch "$NT.done"
     echo "$(date) unpacked"
 fi
-LINK=data/qlever/qlever_wdbench/input/truthy_direct_properties.nt   # graph.nt of the config
 mkdir -p "$(dirname "$LINK")"
 ln -sfn "$NT" "$LINK"
 
 run "$PY" -m src.pipeline.generate --config "$CONFIG"
 
-ROOT=data/pipeline/wdbench_bgpgen
 echo "per shape (seconds, peak memory):"
 for f in "$ROOT"/queries/bgpgen/*/run.json; do echo "$f"; cat "$f"; echo; done
 ls -la "$ROOT/queries" "$ROOT/queries/failed" 2>/dev/null || true

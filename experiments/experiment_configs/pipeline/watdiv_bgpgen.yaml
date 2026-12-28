@@ -1,0 +1,27 @@
+# WatDiv (scale factor 2000, 218,293,997 distinct triples) with BGPgen as the generator (PIPELINE_SPEC section 10,
+# EVALUATION_PLAN E5). Only generate is set up: it runs as a GPULab CPU job (dockerfiles/gpulab/submit_bgpgen.sh).
+# The counterpart from our generator is statistics_based_watdiv_fast_v1 on vw-trainer (generated 2026-11-13..15).
+# Before prepare: add graph.endpoints (the WatDiv QLever instances of that moment) and the methods' settings.
+dataset: watdiv
+root: data/pipeline/watdiv_bgpgen
+
+graph:
+  nt: data/qlever/qlever_watdiv/input/dataset.nt     # the dump the QLever index was built from; BGPgen drops its duplicate lines
+  cache: data/statistics_based_generation/watdiv
+
+generate:                                          # PIPELINE_SPEC section 10: their sampler, FICE's eight shapes
+  kind: bgpgen
+  shapes: [star, path, diamond, flower, snowflake, binary_tree, path_star_ends, cycle]   # cycle last: a shape without queries stops the run
+  per_shape: 21000   # as wdbench_bgpgen.yaml; main workload 17.9-20.1k kept per shape (train 126,691 + val 15,971)
+
+bgpgen:
+  threads: 16        # -j; the GPULab job's CPUs (BGPgen's default, all cores, sees the whole host)
+
+splits:                                            # as YAGO
+  heldout_templates: 0
+  val: 0.1
+  test: generated
+  seed: 0
+
+labels:
+  subquery_timeout_s: 15
