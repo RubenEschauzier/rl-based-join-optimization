@@ -12,6 +12,28 @@
 #                              kept after the job: remove /project_scratch/fice_store when training is finished)
 # Only ever one train job, queued ones included: they write to the same run folders.
 #
+# WORKLOAD=bgpgen (E5): FICE on the BGPgen workload (root data/pipeline/wdbench_bgpgen), on the graph prepared above.
+#   WORKLOAD=bgpgen dockerfiles/gpulab/submit_fice_wdbench.sh prepare                 fice_setup + fice_export only
+#   WORKLOAD=bgpgen VARIANT=fice_drop dockerfiles/gpulab/submit_fice_wdbench.sh train   one job per variant,
+#   WORKLOAD=bgpgen VARIANT=fice_censored dockerfiles/gpulab/submit_fice_wdbench.sh train  both at the same time
+# First copy the BGPgen root from VW .224 into the repo (into a running copy job, as below):
+#   $VW reschauz@10.2.32.224 "tar -C bgpgen_prepare/data/pipeline -cf - --exclude=methods wdbench_bgpgen" \
+#     | ssh $JOB "tar -C $D/repo/data/pipeline --no-same-owner -xf -"
+# Logs: logs/fice_<stage>_bgpgen[_<variant>].log. Results: repo/data/pipeline/wdbench_bgpgen/methods/fice/.
+#
+# WORKLOAD=watdiv: FICE on WatDiv (218M triples), everything in its own folder /project_ghent/fice_watdiv. Same steps:
+#   WORKLOAD=watdiv submit_fice_wdbench.sh copy | prepare (its own factor graph + export, CLUSTER_ID=any) | train
+#   (VARIANT=fice_drop / fice_censored: one job per variant, both at the same time; without VARIANT one job trains both)
+# Copying, after committing: the WDBench FICE repo without its data (external/fice as the git checkout fice_setup needs),
+# the committed code over it, the WatDiv root prepared on VW .227 (~/watdiv_prepare) and the dump:
+#   D=/project_ghent/fice_watdiv; ssh $JOB "mkdir -p $D/repo/data/pipeline $D/repo/data/watdiv && \
+#     tar -C /project_ghent/fice_wdbench/repo -cf - --exclude=./data . | tar -C $D/repo -xf -"
+#   git archive HEAD src experiments dockerfiles external/patches external/locks | ssh $JOB "tar -C $D/repo --no-same-owner -xf -"
+#   $VW reschauz@10.2.32.227 "tar -C watdiv_prepare/data/pipeline -cf - --exclude=methods watdiv" \
+#     | ssh $JOB "tar -C $D/repo/data/pipeline --no-same-owner -xf -"
+#   cat /mnt/data-ssd/watdiv_gpulab/dataset.nt.zst | ssh $JOB "cat > $D/repo/data/watdiv/dataset.nt.zst"
+# Memory for WatDiv is scaled from WDBench by the triple count (estimate): prepare 96 GB, train 160 GB with a 50 GB tmpfs.
+#
 # Everything lives in /project_ghent/fice_wdbench (~250 GB). Logs: logs/fice_prepare.log, logs/fice_train.log there.
 # Results: repo/data/pipeline/wdbench/methods/fice/{graph_build.json,trained.json,runs/}. There is no backup.
 #
@@ -41,25 +63,48 @@ IMAGE="${IMAGE:-buildpack-deps:bookworm}"          # git, curl, a recent glibc; 
 [[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}"
 cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUSTER_ID},"
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
-RUN=/project_ghent/fice_wdbench/repo/dockerfiles/gpulab/run_fice_wdbench.sh
 
-gpus=0; restartable=true; storage=""; environment="{}"
+gpus=0; restartable=true; storage=""
+WORKLOAD=${WORKLOAD:-wdbench}
+env_pairs=()
+case $WORKLOAD in
+    wdbench) [[ -z "${VARIANT:-}" ]] || env_pairs+=("\"VARIANT\": \"$VARIANT\"" "\"TAG\": \"_$VARIANT\"") ;;
+    bgpgen)
+        env_pairs+=('"CONFIG": "experiments/experiment_configs/pipeline/wdbench_bgpgen.yaml"'
+                    '"MARKERS_REPO": "/users/reschauz/bgpgen_prepare"' '"GRAPH_ROOT": "data/pipeline/wdbench"')
+        if [[ $STAGE == train ]]; then
+            [[ -n "${VARIANT:-}" ]] || { echo "WORKLOAD=bgpgen train needs VARIANT=fice_drop or fice_censored" >&2; exit 1; }
+            env_pairs+=("\"VARIANT\": \"$VARIANT\"" "\"TAG\": \"_bgpgen_$VARIANT\"")
+        else
+            env_pairs+=('"TAG": "_bgpgen"')
+        fi ;;
+    watdiv)
+        env_pairs+=('"WORK": "/project_ghent/fice_watdiv"' '"CONFIG": "experiments/experiment_configs/pipeline/watdiv.yaml"'
+                    '"MARKERS_REPO": "/users/reschauz/watdiv_prepare"')
+        env_pairs+=("\"TAG\": \"_watdiv${VARIANT:+_$VARIANT}\"")
+        [[ -z "${VARIANT:-}" ]] || env_pairs+=("\"VARIANT\": \"$VARIANT\"") ;;
+    *) echo "WORKLOAD must be wdbench, bgpgen or watdiv" >&2; exit 1 ;;
+esac
+[[ $WORKLOAD == watdiv ]] && DS=watdiv || DS=wdbench
+RUN=/project_ghent/fice_$DS/repo/dockerfiles/gpulab/run_fice_wdbench.sh
 command_json="[\"bash\", \"$RUN\", \"$STAGE\"]"
 case $STAGE in
     copy)
         cpus=2; memory=4; duration="12 hours"; restartable=false
         command_json='["sleep", "infinity"]' ;;
     prepare)
-        cpus=8; memory=260; duration="1 day" ;;
+        cpus=8; memory=260; duration="1 day"
+        [[ $DS == watdiv ]] && memory=96 ;;
     train)
-        gpus=1; cpus=8; memory=450; duration="2 weeks"
+        gpus=1; cpus=8; memory=450; duration="2 weeks"; tmpfs_gb=150
+        [[ $DS == watdiv ]] && { memory=160; tmpfs_gb=50; }
         [[ $CLUSTER_ID == 13 ]] && STORE="${STORE:-scratch}" || STORE="${STORE:-tmpfs}"
         case $STORE in
-            tmpfs) storage=', {"hostPath": "tmpfs", "containerPath": "/store", "sizeGb": 150}' ;;
+            tmpfs) storage=', {"hostPath": "tmpfs", "containerPath": "/store", "sizeGb": '$tmpfs_gb'}' ;;
             scratch)
-                memory=320
+                [[ $DS == watdiv ]] && memory=110 || memory=320
                 storage=', {"hostPath": "/project_scratch", "containerPath": "/project_scratch"}'
-                environment='{"STORE_DIR": "/project_scratch/fice_store"}'
+                env_pairs+=('"STORE_DIR": "/project_scratch/fice_store'"${VARIANT:+_${WORKLOAD}_$VARIANT}"'"')
                 # exec: the run script has to receive GPULab's halt signal itself
                 command_json="[\"bash\", \"-c\", \"df -h /project_scratch && mkdir -p /project_scratch/fice_store && exec bash $RUN train\"]" ;;
             *) echo "STORE must be tmpfs or scratch" >&2; exit 1 ;;
@@ -67,10 +112,11 @@ case $STAGE in
     *) echo "stage must be copy, prepare or train" >&2; exit 1 ;;
 esac
 
+environment="{$(IFS=,; echo "${env_pairs[*]}")}"
 job_json=$(cat <<EOF
 {
-  "name": "fice-wdbench-${STAGE}",
-  "description": "FICE (cardinality estimation baseline) on WDBench, 1.25 billion triples: ${STAGE}.",
+  "name": "fice-${DS}-${STAGE}$([[ $WORKLOAD == bgpgen ]] && echo -bgpgen)${VARIANT:+-$VARIANT}",
+  "description": "FICE (cardinality estimation baseline) on ${DS}: ${STAGE}, workload ${WORKLOAD}${VARIANT:+, $VARIANT}.",
   "request": {
     "docker": {
       "image": "${IMAGE}",

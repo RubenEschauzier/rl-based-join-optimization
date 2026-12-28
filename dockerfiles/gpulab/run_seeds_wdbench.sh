@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
-# Seeds of our WDBench model inside one GPULab job, one GPU per seed. Submitted by submit_seeds_wdbench.sh, which
+# Seeds of our WDBench (or WatDiv) model inside one GPULab job, one GPU per seed. Submitted by submit_seeds_wdbench.sh, which
 # explains the steps.
 #   run_seeds_wdbench.sh BUDGET "SEEDS"     e.g. run_seeds_wdbench.sh 10k "1 2 3 4"
 # Each seed trains qf_hcs_<BUDGET>_local_codes_wdbench.yaml with training.seed = the seed, everything else unchanged.
+# WORKLOAD=bgpgen (E5): the same model and index, trained on the BGPgen workload's queries and labels
+# (data/pipeline/wdbench_bgpgen); runs, logs and validation graphs get a _bgpgen suffix.
+# WORKLOAD=watdiv: WatDiv's own graph, index and workload (qf_hcs_<BUDGET>_local_codes_watdiv.yaml), everything in
+# /project_ghent/ours_watdiv.
 # A seed whose run already has all epochs is skipped; an unfinished one continues from its last full epoch.
 set -euo pipefail
 
 BUDGET=${1:?budget, e.g. 10k}
 SEEDS=${2:?seeds, e.g. "1 2 3 4"}
-WORK=${WORK:-/project_ghent/ours_wdbench}
 STORE_DIR=${STORE_DIR:-/store}               # the job's tmpfs, or the node's local disk (STORE=scratch)
+WORKLOAD=${WORKLOAD:-wdbench}                # wdbench (our generator), bgpgen (WDBench, BGPgen's queries) or watdiv
+case $WORKLOAD in
+    wdbench) SUFFIX="" DS=wdbench GRAPH_NAME=wdbench ;;
+    bgpgen) SUFFIX=_bgpgen DS=wdbench GRAPH_NAME=wdbench ;;
+    watdiv) SUFFIX="" DS=watdiv GRAPH_NAME=watdiv_stream ;;
+    *) echo "WORKLOAD: wdbench, bgpgen or watdiv"; exit 1 ;;
+esac
+WORK=${WORK:-/project_ghent/ours_$DS}
 TRAINER_REPO=/users/reschauz/rl-based-join-optimization   # the paths in the configs
 mkdir -p "$WORK/logs" "$WORK/configs" "$WORK/runs"
-exec > >(tee -a "$WORK/logs/seeds_${BUDGET}.log") 2>&1
-echo "== $(date) job ${GPULAB_JOB_ID:-local} budget $BUDGET seeds $SEEDS on $(hostname)"
+exec > >(tee -a "$WORK/logs/seeds_${BUDGET}${SUFFIX}.log") 2>&1
+echo "== $(date) job ${GPULAB_JOB_ID:-local} budget $BUDGET workload $WORKLOAD seeds $SEEDS on $(hostname)"
 cd "$WORK/repo"
 
 PIDS=()
@@ -42,32 +53,34 @@ nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 $PY -c "import torch; n = torch.cuda.device_count(); print(n, 'GPUs'); [torch.ones(1, device=f'cuda:{i}') for i in range(n)]"
 
 # The local graph is read at random places all the time: from memory or local disk, not over NFS.
-GRAPH=$WORK/repo/data/statistics_based_generation/wdbench/graph
+GRAPH=$WORK/repo/data/statistics_based_generation/$GRAPH_NAME/graph
 if [ ! -e "$STORE_DIR/graph/manifest.json" ]; then
     echo "$(date) copying $(du -sh "$GRAPH" | cut -f1) graph to $STORE_DIR"
     rm -rf "$STORE_DIR/graph.partial"; cp -r "$GRAPH" "$STORE_DIR/graph.partial"; mv "$STORE_DIR/graph.partial" "$STORE_DIR/graph"
     echo "$(date) copied"
 fi
 
-BASE=experiments/experiment_configs/quotient_encoder/qf_hcs_${BUDGET}_local_codes_wdbench.yaml
-VAL_GRAPHS=$STORE_DIR/val_graphs_$BUDGET     # shared by the seeds of this job: seed one builds it, the others wait
+BASE=experiments/experiment_configs/quotient_encoder/qf_hcs_${BUDGET}_local_codes_$DS.yaml
+VAL_GRAPHS=$STORE_DIR/val_graphs_$BUDGET$SUFFIX   # shared by the seeds of this job: seed one builds it, the others wait
 seed_config() {   # SEED -> path of its config: the base config with this job's paths, the seed and its own run name
-    $PY - "$BASE" "$1" "$WORK/configs/qf_hcs_${BUDGET}_seed$1.yaml" <<PYTHON
+    $PY - "$BASE" "$1" "$WORK/configs/qf_hcs_${BUDGET}${SUFFIX}_seed$1.yaml" <<PYTHON
 import sys, yaml
 base, seed, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 fix = lambda v: v.replace("$TRAINER_REPO", "$WORK/repo") if isinstance(v, str) else v
 walk = lambda d: {k: walk(v) if isinstance(v, dict) else fix(v) for k, v in d.items()}
 cfg = walk(yaml.safe_load(open(base)))
+if "$SUFFIX":                       # the BGPgen workload: its queries and labels, the same graph and index
+    cfg["data"] = {k: v.replace("/data/pipeline/wdbench/", "/data/pipeline/wdbench_bgpgen/") for k, v in cfg["data"].items()}
 cfg["encoder"]["local"]["graph"] = "$STORE_DIR/graph"
 cfg["encoder"]["local"]["val_graphs"] = "$VAL_GRAPHS"
 cfg["training"]["seed"] = seed
-cfg["training"]["name"] = f"{cfg['training']['name']}_seed{seed}"
+cfg["training"]["name"] = f"{cfg['training']['name']}$SUFFIX" + f"_seed{seed}"
 cfg["training"]["output_root"] = "$WORK/runs"
 yaml.safe_dump(cfg, open(out, "w"), sort_keys=False)
 print(out)
 PYTHON
 }
-latest_run() { ls -dt "$WORK/runs/qf_hcs_${BUDGET}_local_codes_wdbench_seed$1"-* 2>/dev/null | head -1; }
+latest_run() { ls -dt "$WORK/runs/qf_hcs_${BUDGET}_local_codes_${DS}${SUFFIX}_seed$1"-* 2>/dev/null | head -1; }
 epochs_done() { [ -f "$1/train_progress.json" ] && $PY -c "import json,sys; print(len(json.load(open(sys.argv[1]))['val_loss']))" "$1/train_progress.json" || echo 0; }
 N_EPOCH=$($PY -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['training']['n_epoch'])" "$BASE")
 
@@ -85,11 +98,11 @@ for seed in $SEEDS; do
     builder_next=$([ -f "$VAL_GRAPHS/graphs.json" ] && echo "${builder:-}" || echo new)
     echo "$(date) seed $seed on GPU $gpu: ${args[*]}"
     CUDA_VISIBLE_DEVICES=$gpu setsid "$PY" -m src.quotient_encoder.pretrain "${args[@]}" \
-        > "$WORK/logs/train_${BUDGET}_seed${seed}.log" 2>&1 &
+        > "$WORK/logs/train_${BUDGET}${SUFFIX}_seed${seed}.log" 2>&1 &
     PIDS+=($!); gpu=$((gpu + 1)); first=0
     [ "$builder_next" = new ] && builder=$!
 done
 code=0
 for p in "${PIDS[@]}"; do wait "$p" || code=$?; done
-echo "== $(date) budget $BUDGET seeds $SEEDS done, exit $code"
+echo "== $(date) budget $BUDGET workload $WORKLOAD seeds $SEEDS done, exit $code"
 exit $code

@@ -8,6 +8,9 @@
 #   DRY_RUN=1 ... prints the job, submits nothing.
 # Other resources: CLUSTER_ID (default 11 = H200; torch 2.3.1+cu121 does not run on Blackwell, so not 13), CPUS,
 # CPU_MEMORY_GB, MIN_DURATION, MAX_DURATION.
+#   WORKLOAD=bgpgen       train on the BGPgen workload instead (E5; copy its features and labels too, below)
+#   WORKLOAD=watdiv       WatDiv instead of WDBench: its own folder /project_ghent/ours_watdiv, copy below. There is no
+#                         vw-trainer seed 0 on WatDiv, so give it all seeds, e.g. SEEDS="0 1 2"
 #   STORE=tmpfs|scratch   where the job puts the 45 GB local graph and the 35 GB validation graphs: memory (default),
 #                         or the node's local disk (/project_scratch/ours_store, kept after the job: remove it after)
 # Fewer GPUs free: split the seeds over jobs (SEEDS="1 2", then SEEDS="3 4"); each job copies the graph itself.
@@ -28,6 +31,16 @@
 #       statistics_based_generation/wdbench/graph" \
 #     | ssh $JOB "mkdir -p $D/repo/data && tar -C $D/repo/data --no-same-owner -xf -"
 # (-h copies pred_pairs.npz, a link in blocks_*, as a file), then cancel the copy job. ~55 GB through your machine.
+# WORKLOAD=bgpgen also needs the BGPgen workload's features and labels (prepared on VW .224, ~/bgpgen_prepare):
+#   $VW reschauz@10.2.32.224 "tar -C bgpgen_prepare/data -cf - pipeline/wdbench_bgpgen/methods/ours/features \
+#       pipeline/wdbench_bgpgen/labels/subquery_labels_train.json pipeline/wdbench_bgpgen/labels/subquery_labels_val.json" \
+#     | ssh $JOB "tar -C $D/repo/data --no-same-owner -xf -"          (VW="ssh -J vw-bastion")
+# WORKLOAD=watdiv: D=/project_ghent/ours_watdiv, the same git archive into $D/repo, then everything from VW .227
+# (~/watdiv_prepare, prepared 2026-12-28/29):
+#   $VW reschauz@10.2.32.227 "tar -C watdiv_prepare/data -chf - --exclude=val_graphs pipeline/watdiv/methods/ours/features/dataset_train \
+#       pipeline/watdiv/methods/ours/features/dataset_val pipeline/watdiv/labels/subquery_labels_train.json \
+#       pipeline/watdiv/labels/subquery_labels_val.json pipeline/watdiv/methods/ours/index/blocks_10000 \
+#       statistics_based_generation/watdiv_stream/graph" | ssh $JOB "mkdir -p $D/repo/data && tar -C $D/repo/data --no-same-owner -xf -"
 #
 # Memory (cpuMemoryGb is the limit for everything, the tmpfs included): per seed ~25 GB (estimate; the 10k run fits
 # next to the OS in vw-trainer's 31 GB with the graph memory-mapped), plus 45 GB graph and 35 GB validation graphs in
@@ -41,12 +54,14 @@ IMAGE="${IMAGE:-buildpack-deps:bookworm}"          # curl and a recent glibc; th
 [[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}"
 cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUSTER_ID},"
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
-RUN=/project_ghent/ours_wdbench/repo/dockerfiles/gpulab/run_seeds_wdbench.sh
 BUDGET=${BUDGET:-10k}
+WORKLOAD=${WORKLOAD:-wdbench}
+[[ $WORKLOAD == watdiv ]] && DS=watdiv || DS=wdbench
+RUN=/project_ghent/ours_$DS/repo/dockerfiles/gpulab/run_seeds_wdbench.sh
 SEEDS=${SEEDS:-1 2 3 4}
 n_seeds=$(wc -w <<< "$SEEDS")
 
-gpus=0; restartable=true; storage=""; environment="{}"
+gpus=0; restartable=true; storage=""; environment="{\"WORKLOAD\": \"$WORKLOAD\"}"
 case $STAGE in
     copy)
         cpus=2; memory=4; duration="12 hours"; restartable=false
@@ -63,7 +78,7 @@ case $STAGE in
                 command_json="[\"bash\", \"-c\", \"exec bash $RUN $BUDGET '$SEEDS'\"]" ;;
             scratch)
                 storage=', {"hostPath": "/project_scratch", "containerPath": "/project_scratch"}'
-                environment='{"STORE_DIR": "/project_scratch/ours_store"}'
+                environment="{\"STORE_DIR\": \"/project_scratch/ours_store\", \"WORKLOAD\": \"$WORKLOAD\"}"
                 command_json="[\"bash\", \"-c\", \"df -h /project_scratch && mkdir -p /project_scratch/ours_store && exec bash $RUN $BUDGET '$SEEDS'\"]" ;;
             *) echo "STORE must be tmpfs or scratch" >&2; exit 1 ;;
         esac ;;
@@ -72,8 +87,8 @@ esac
 
 job_json=$(cat <<EOF
 {
-  "name": "ours-wdbench-${STAGE}${BUDGET:+-$BUDGET}",
-  "description": "Learned cardinality estimator on WDBench (1.25 billion triples): ${STAGE}, budget ${BUDGET}, seeds ${SEEDS}.",
+  "name": "ours-${DS}-${STAGE}${BUDGET:+-$BUDGET}$([[ $WORKLOAD == bgpgen ]] && echo -bgpgen)",
+  "description": "Learned cardinality estimator on ${DS}: ${STAGE}, budget ${BUDGET}, workload ${WORKLOAD}, seeds ${SEEDS}.",
   "request": {
     "docker": {
       "image": "${IMAGE}",
