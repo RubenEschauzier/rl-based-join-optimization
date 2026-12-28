@@ -19,8 +19,9 @@ DEFAULTS = {
     "external_test": [],
     "labels": {"subquery_timeout_s": 15},
     # big_endpoint: the QLever instance (with more memory) for the per-predicate statistics, multiplicities and HLL
-    # sketches (COUNT/SELECT DISTINCT over a whole predicate); default the first of graph.endpoints
-    "stats": {"big_endpoint": None},
+    # sketches (COUNT/SELECT DISTINCT over a whole predicate); default the first of graph.endpoints.
+    # reuse: stats directories of another workload on the same graph, values taken over after a recounted sample
+    "stats": {"big_endpoint": None, "reuse": []},
     "methods": ["ours", "gnce", "fice", "qlever"],
     "timeout_s": 60,
 }

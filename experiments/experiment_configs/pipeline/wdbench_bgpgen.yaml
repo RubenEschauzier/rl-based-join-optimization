@@ -54,8 +54,10 @@ external_test:                                     # PIPELINE_SPEC section 9: 31
 labels:
   subquery_timeout_s: 15
 
-stats:                                             # P2860 (252M triples) needs > 3.5 GB for COUNT/SELECT DISTINCT
-  big_endpoint: http://10.2.32.214:7015            # docker qlever_big_stats on .214: -m 12000M, -s 600s, cores 0,16
+stats:                                             # 12-28: the big stats instance is gone (removed 12-18); take the
+  # predicate statistics over from the WDBench run (same graph): 2,561 of 2,709 BGPgen predicates are there, the other
+  # 148 are counted on graph.endpoints[0]. Path on .224, where prepare runs.
+  reuse: [/users/reschauz/wdbench_prepare/data/pipeline/wdbench/stats]
 
 methods: [ours, gnce, fice, qlever]
 timeout_s: 60

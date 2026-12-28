@@ -156,11 +156,14 @@ def count_statistic(name, keys, query_of, stats_dir, reuse_dirs, endpoints, time
     return values
 
 
-def multiplicity_statistic(predicates, stats_dir, reuse_dirs, endpoint, verify, rng):
+def multiplicity_statistic(predicates, stats_dir, reuse_dirs, endpoint, verify, rng, occurrences=None):
     name, path = "multiplicities.json", stats_dir / "multiplicities.json"
     values, reused = _take_over(name, predicates, path, reuse_dirs)
     if reused:
-        for p in rng.sample(sorted(reused), min(verify, len(reused))):
+        # with occurrences: recompute the smallest predicates (a big one can exceed a small endpoint, WDBench P31)
+        sample = (sorted(reused, key=lambda p: occurrences.get(p, 0))[:verify] if occurrences is not None
+                  else rng.sample(sorted(reused), min(verify, len(reused))))
+        for p in sample:
             fresh = list(extract_multiplicities(endpoint, p)[p])
             if any(abs(a - b) > 1e-9 * max(1.0, abs(b)) for a, b in zip(fresh, reused[p])):
                 raise SystemExit(f"[stats] {name}: reused value of {p} differs from QLever "
@@ -238,7 +241,7 @@ def statistics(queries, stats_dir, args, endpoints, big_endpoint=None):
                     endpoints, args.timeout, args.verify_reused, rng)
     # whole-predicate COUNT/SELECT DISTINCT: one endpoint with enough memory (WDBench P2860 needs > 3.5 GB)
     big = big_endpoint or endpoints[0]
-    multiplicity_statistic(predicates, stats_dir, args.reuse_stats, big, 5, rng)
+    multiplicity_statistic(predicates, stats_dir, args.reuse_stats, big, 5, rng, occurrences)
     hll_statistic(predicates, stats_dir, args.reuse_stats, big, occurrences, 2)
 
 

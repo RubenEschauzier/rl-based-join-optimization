@@ -79,6 +79,7 @@ def run_stats(ctx):
     ctx.run_cmd([sys.executable, "-m", "src.pipeline.shared", "stats", "--out", ctx.path("stats"),
                  "--endpoints", ",".join(endpoints(ctx.cfg)), "--timeout", ctx.cfg["timeout_s"],
                  *(["--big-endpoint", str(big).rstrip("/")] if big else []),
+                 *(["--reuse", *map(str, ctx.cfg["stats"]["reuse"])] if ctx.cfg["stats"].get("reuse") else []),
                  "--queries", *stats_query_dirs(ctx.cfg)])
 
 
@@ -97,7 +98,10 @@ def stats_main(args):
         part = read_queries(directory)
         print(f"[stats] {len(part):,} queries in {directory}", flush=True)
         queries += part
-    options = argparse.Namespace(reuse_stats=[], timeout=args.timeout, verify_reused=0, seed=0)
+    # --reuse: another dataset's stats directory on the same graph; values found there are taken over after
+    # recounting a sample (prepare_pretraining_data._take_over)
+    options = argparse.Namespace(reuse_stats=[Path(d) for d in args.reuse], timeout=args.timeout,
+                                 verify_reused=20 if args.reuse else 0, seed=0)
     statistics(queries, Path(args.out), options, [e for e in args.endpoints.split(",") if e], args.big_endpoint)
 
 
@@ -143,6 +147,7 @@ def main(argv=None):
     s.add_argument("--endpoints", required=True)
     s.add_argument("--timeout", type=float, default=60)
     s.add_argument("--big-endpoint", default=None, help="for multiplicities and HLL sketches; default the first endpoint")
+    s.add_argument("--reuse", nargs="*", default=[], help="stats directories of the same graph to take values over from")
     s.add_argument("--queries", nargs="+", required=True, help="directories whose top-level files are query lists")
     args = p.parse_args(argv)
     stats_main(args)
