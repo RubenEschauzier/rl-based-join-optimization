@@ -45,7 +45,7 @@ case $STAGE in
         cpus=2; memory=4; duration="12 hours"; restartable=false
         command_json='["sleep", "infinity"]' ;;
     train)
-        gpus=${GPUS:-$(wc -w <<< "$BUDGETS")}; cpus=$((8 * gpus)); duration="1 week"
+        gpus=${GPUS:-$(wc -w <<< "$BUDGETS")}; cpus=$((4 * gpus)); duration="1 week"
         memory=$((20 + 40 * gpus))
         # exec: the run script has to receive GPULab's halt signal itself
         command_json="[\"bash\", \"-c\", \"exec bash $RUN '$BUDGETS'\"]" ;;
