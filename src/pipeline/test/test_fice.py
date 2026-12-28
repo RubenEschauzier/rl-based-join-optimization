@@ -483,3 +483,50 @@ def test_optional_patches_leave_other_configs_alone():
     assert "large_graph" not in s and fice.variant_patches(s, "fice_drop") == fice.VARIANTS["fice_drop"]
     s = fice.settings({"fice": {"large_graph": True}})
     assert fice.variant_patches(s, "fice_drop")[-1] == "fice-large-graph.patch"
+    s = fice.settings({"fice": {"full_literals": True}})
+    assert fice.variant_patches(s, "fice_drop")[-1] == "fice-full-literals.patch"
+
+
+def test_sub_queries_keep_the_graphs_spelling():
+    """As for GNCE; the single patterns' counts are still looked up by the labels' (decoded) spelling."""
+    escaped, decoded = '"G\\u00E9rard V"', '"Gérard V"'
+    graph = [f"?v0 {P1} {escaped} .", f"?v0 {P2} ?v1 .", f"?v1 {P3} ?v2 ."]
+    label = [p.replace(escaped, decoded) for p in graph]
+    regression, parents, n = fice.export_split(
+        [_record(graph, 7)], {_query(graph): {"triple_patterns": label, "counts": {"3": 4}}},
+        {p: 5 for p in label}, censored=False)
+    objects = [t[2] for r in regression + parents[0]["subqueries"] for t in r["triples"] if t[1] == P1]
+    assert set(objects) == {escaped} and len(regression) == 2 and n["singletons"] == 3 and n["singletons_missing"] == 0
+
+
+@needs_env
+def test_full_literals(tmp_path):
+    """fice-full-literals: literals with spaces stay whole and apart; a graph without them comes out the same."""
+    literals = ['"Secondary schools"@en', '"Secondary roads"@en', '"a . "', '"x"']
+    spaced = TOY_NT + [(A, P3, o) for o in literals]
+    order = ["fice-low-memory-load.patch"]
+    script = """
+        import json, sys
+        from fice.datasets import NTDatasets
+        for name in sys.argv[2:]:
+            NTDatasets(url=f"file:///{name}.nt", root=f"{sys.argv[1]}/{name}", dataset_name=name)
+    """
+    path = tmp_path / "load.py"
+    path.write_text(textwrap.dedent(script))
+    maps = {}
+    for version, patches in (("theirs", order), ("whole", order + ["fice-full-literals.patch"])):
+        code = fice.make_code_copy(tmp_path / version, patches, tmp_path / f"data_{version}", log=lambda m: None)
+        sets = [("plain", TOY_NT, " "), ("spaced", spaced, " ")] + ([("tabs", spaced, "\t")] if version == "whole" else [])
+        for name, triples, sep in sets:
+            raw = tmp_path / f"root_{version}" / name / "raw"
+            raw.mkdir(parents=True)
+            (raw / f"{name}.nt").write_text("".join(sep.join(t) + " .\n" for t in triples))
+        proc = subprocess.run([str(ENV_PYTHON), str(path), str(tmp_path / f"root_{version}"), *(t[0] for t in sets)], cwd=code,
+                              env={"PYTHONPATH": f"{code}:{code / 'scripts'}"}, capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        for name, *_ in sets:
+            maps[version, name] = (tmp_path / f"root_{version}" / name / "processed" / "entity_to_id.json").read_text()
+    assert maps["theirs", "plain"] == maps["whole", "plain"]
+    assert set(literals) <= set(json.loads(maps["whole", "spaced"]))
+    assert maps["whole", "tabs"] == maps["whole", "spaced"]
+    assert '"Secondary' in json.loads(maps["theirs", "spaced"]) and '"Secondary schools"@en' not in json.loads(maps["theirs", "spaced"])

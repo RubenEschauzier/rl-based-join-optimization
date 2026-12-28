@@ -178,3 +178,15 @@ def test_their_loader_reads_export(tmp_path):
         """, tmp_path)
         lines = out.split()
         assert lines[1] == lines[3] == str(variant == "gnce_censored")
+
+
+def test_sub_queries_keep_the_graphs_spelling():
+    """The dump and the split write é as \\u00E9, labels/ hold it decoded: sub-queries get the dump's spelling."""
+    escaped, decoded = '"G\\u00E9rard \\U0001F6B9 V"@fr', '"Gérard \U0001F6B9 V"@fr'
+    graph = [f"?v0 {P1} {escaped} .", f"?v0 {P2} ?v1 .", f"?v1 {P3} ?v2 ."]
+    label = [p.replace(escaped, decoded) for p in (graph[1], graph[0], graph[2])]          # labels: another order
+    records, _ = gnce.labelled_records([_record(graph, 7)], {_query(graph): {"triple_patterns": label, "counts": {"3": 4}}},
+                                       censored=False)
+    assert [r["triples"] for r in records] == [[t[:-2].split(" ", 2) + ["."] for t in graph],
+                                               [["?v0", P2, "?v1", "."], ["?v0", P1, escaped, "."]]]
+    assert records[1]["x"] == [escaped]

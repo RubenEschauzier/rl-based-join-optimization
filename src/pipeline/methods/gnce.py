@@ -64,6 +64,7 @@ import yaml
 
 from src.pipeline.config import REPO, method_config, repo_path
 from src.pipeline.patching import apply_patch
+from src.pipeline.spelling import graph_spelling
 from src.pipeline.trained import (drop_trained, format_qerror, new_run_dir, qerror_summary, read_trained,
                                   record_trained, require_prepared, run_dirs)
 
@@ -262,13 +263,14 @@ def labelled_records(raw_records, labels, censored):
         if entry is None:
             continue
         imputed = set(entry.get("imputed", []))
+        patterns = graph_spelling(entry["triple_patterns"], record["triples"])
         for mask, count in entry["counts"].items():
             if mask in imputed:
                 if not censored:
                     n["imputed_dropped"] += 1
                     continue
                 n["imputed"] += 1
-            rec = sub_record(entry["triple_patterns"], int(mask), count)
+            rec = sub_record(patterns, int(mask), count)
             if censored:
                 rec["censored"] = mask in imputed
             out.append(rec)

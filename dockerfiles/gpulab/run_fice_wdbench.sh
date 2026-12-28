@@ -9,7 +9,7 @@ WORK=${WORK:-/project_ghent/fice_wdbench}
 CONFIG=${CONFIG:-experiments/experiment_configs/pipeline/wdbench.yaml}
 MARKERS_REPO=${MARKERS_REPO:-/users/reschauz/hpc_stage/repo}   # where the copied splits, labels and stats were made
 STORE_DIR=${STORE_DIR:-/store}                                  # the job's tmpfs
-# BGPgen workload (E5, CONFIG=.../wdbench_bgpgen.yaml): GRAPH_ROOT=data/pipeline/wdbench shares that root's factor
+# BGPgen workload (E5, CONFIG=.../wdbench_bgpgen.yaml): GRAPH_ROOT=data/pipeline/wdbench_literals shares that root's factor
 # graph (prepare runs only fice_setup + fice_export, experiments/hpc/fice_shared_graph_prepare.py); VARIANT=fice_drop
 # or fice_censored trains only that variant, so both can run as separate jobs; TAG names this job's log.
 GRAPH_ROOT=${GRAPH_ROOT:-}

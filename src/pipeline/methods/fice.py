@@ -26,6 +26,11 @@ Patches:
   node of the factor graph for each batch (13 GB on WDBench) and ships its entity part to the GPU, unread. The patch
   looks the few hundred ids up in the sampled ids instead; batches are identical (test_large_graph_batches_match).
   FICE_FACTOR_STORE_DIR can point training at a copy of the factor graph files on faster storage.
+- fice-full-literals.patch (both, only with fice.full_literals): their graph parse cuts a line at spaces, so
+  "Secondary schools" becomes "Secondary and merges with every literal that starts the same, and a query's literal is
+  not found (WDBench: 4.3% of the validation records, found 2026-12-28). The patch keeps the whole object, and
+  reads tab-separated dumps (WatDiv), where theirs fails. Graphs
+  whose literals have no spaces, or none at all (YAGO), come out the same.
 - fice-censored-loss.patch (fice_censored): a query flagged `"censored": true` has a lower bound as y; its smooth L1
   is 0 when the prediction is at or above the bound, and ranking pairs whose smaller item is censored are left out.
 Zero counts need no patch: FICE's target is log1p(y), so y = 0 is the target 0 (decided 2026-12-10).
@@ -79,6 +84,7 @@ import yaml
 
 from src.pipeline.config import REPO, method_config, repo_path
 from src.pipeline.patching import apply_patch
+from src.pipeline.spelling import graph_spelling
 from src.pipeline.trained import (drop_trained, new_run_dir, read_trained, record_trained, require_prepared,
                                   run_dirs)
 
@@ -114,7 +120,8 @@ DEFAULTS = {
 def variant_patches(s, variant):
     # optional ones only when the config asks for them: a new default would change the markers of finished datasets
     return (VARIANTS[variant] + (["fice-resume.patch"] if s["train"].get("resume") else [])
-            + (["fice-large-graph.patch"] if s.get("large_graph") else []))
+            + (["fice-large-graph.patch"] if s.get("large_graph") else [])
+            + (["fice-full-literals.patch"] if s.get("full_literals") else []))
 
 
 def settings(cfg):
@@ -457,6 +464,7 @@ def parent_items(record, entry, patterns_count, censored):
         counts[m], flags[m] = y, False
         n_imp["singletons"] += 1
     prefixes = assign_prefixes(list(counts), n)
+    patterns = graph_spelling(patterns, record["triples"])       # after the lookup in patterns_count
     items = []
     for m in sorted(counts):
         item = {"triples": [split_pattern(patterns[i]) for i in range(n) if m >> i & 1], "y": counts[m],

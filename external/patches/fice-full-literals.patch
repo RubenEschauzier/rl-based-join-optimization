@@ -1,0 +1,15 @@
+diff --git a/fice/datasets.py b/fice/datasets.py
+--- a/fice/datasets.py
++++ b/fice/datasets.py
+@@ -122,7 +122,10 @@ class NTDatasets(InMemoryDataset):
+             # pipeline: iterate the file instead of readlines() (same lines, never all in memory)
+             for line in tqdm(file, desc="Processing triples"):
+                 # split into three last whitespace-separated tokens (s, p, o.)
+-                parts = line.strip().split(" ")[:3]
++                # pipeline: the object is all of the rest, a literal may contain spaces (theirs cut it at the first)
++                # and a dump may separate the terms by tabs (WatDiv)
++                tab = "\t" in line.split(" ", 1)[0]
++                parts = line.strip().removesuffix(" .").split("\t" if tab else " ", 2)
+                 if len(parts) != 3:
+                     raise ValueError(f"Malformed line: {line}")
+                     # skip malformed/empty lines

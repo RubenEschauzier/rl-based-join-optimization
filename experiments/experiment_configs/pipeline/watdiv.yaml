@@ -52,6 +52,7 @@ timeout_s: 60
 
 fice:
   large_graph: true   # as WDBench: 218M triples
+  full_literals: true # tab-separated dump, literals with spaces: their parser fails on it (12-28)
   train:
     epochs: 35        # as ours and FICE on WDBench
     resume: true

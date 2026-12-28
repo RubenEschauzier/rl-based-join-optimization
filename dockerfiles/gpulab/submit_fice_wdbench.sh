@@ -5,6 +5,9 @@
 #   dockerfiles/gpulab/submit_fice_wdbench.sh copy       1. a small job that only waits, to copy the data into (below)
 #   dockerfiles/gpulab/submit_fice_wdbench.sh prepare    2. FICE's graph, once; no GPU, took 2.6 h (CLUSTER_ID=any: any free node)
 #   dockerfiles/gpulab/submit_fice_wdbench.sh train      3. H200: fice_drop, then fice_censored
+#   dockerfiles/gpulab/submit_fice_wdbench.sh rebuild    the graph and query sets again with whole literals (their parser
+#                              cuts a literal at its first space, 12-28), for evaluating the trained models; no GPU, any
+#                              free node, in a root of its own: repo/data/pipeline/wdbench_literals. Can run next to train.
 #   DRY_RUN=1 ... prints the job, submits nothing.
 # Other resources: CLUSTER_ID, CPUS, CPU_MEMORY_GB, MIN_DURATION, MAX_DURATION. The cluster needs /project_ghent.
 #   CLUSTER_ID=13 ... train    RTX PRO 6000 (96 GB), 503 GB RAM: STORE=scratch by default there
@@ -12,7 +15,7 @@
 #                              kept after the job: remove /project_scratch/fice_store when training is finished)
 # Only ever one train job, queued ones included: they write to the same run folders.
 #
-# WORKLOAD=bgpgen (E5): FICE on the BGPgen workload (root data/pipeline/wdbench_bgpgen), on the graph prepared above.
+# WORKLOAD=bgpgen (E5): FICE on the BGPgen workload (root data/pipeline/wdbench_bgpgen), on the graph of the rebuild step.
 #   WORKLOAD=bgpgen dockerfiles/gpulab/submit_fice_wdbench.sh prepare                 fice_setup + fice_export only
 #   WORKLOAD=bgpgen VARIANT=fice_drop dockerfiles/gpulab/submit_fice_wdbench.sh train   one job per variant,
 #   WORKLOAD=bgpgen VARIANT=fice_censored dockerfiles/gpulab/submit_fice_wdbench.sh train  both at the same time
@@ -51,16 +54,16 @@
 # continues (prepare: finished steps are skipped, train: from the last full epoch).
 #
 # Memory: cpuMemoryGb is the limit for everything, the tmpfs included (12-23: killed at the limit while loading).
-# prepare peaked at 154 GB. train, estimated: ~200-230 GB for FICE (entity maps, held during training, and the graph),
+# prepare peaked at 154 GB (rebuild: 37% more entities, not measured). train, estimated: ~200-230 GB for FICE (entity maps, held during training, and the graph),
 # plus 133 GB of factor graph in the tmpfs, plus growth during training (3.5 GB/day on YAGO).
 set -euo pipefail
 
-STAGE=${1:?copy, prepare or train}
+STAGE=${1:?copy, prepare, train or rebuild}
 : "${PROJECT:?Set PROJECT to your GPULab project name}"
 GPULAB_CERT="${GPULAB_CERT:-${HOME}/pemfiles/login_ilabt_imec_be_reschauz@ugent.be.pem}"
 IMAGE="${IMAGE:-buildpack-deps:bookworm}"          # git, curl, a recent glibc; the run script installs the rest
 # 11 = H200. "any": GPULab picks a free node (copy does this by default; prepare can too, neither needs a GPU).
-[[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}"
+[[ $STAGE == copy || $STAGE == rebuild ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}"
 cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUSTER_ID},"
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
 
@@ -71,7 +74,7 @@ case $WORKLOAD in
     wdbench) [[ -z "${VARIANT:-}" ]] || env_pairs+=("\"VARIANT\": \"$VARIANT\"" "\"TAG\": \"_$VARIANT\"") ;;
     bgpgen)
         env_pairs+=('"CONFIG": "experiments/experiment_configs/pipeline/wdbench_bgpgen.yaml"'
-                    '"MARKERS_REPO": "/users/reschauz/bgpgen_prepare"' '"GRAPH_ROOT": "data/pipeline/wdbench"')
+                    '"MARKERS_REPO": "/users/reschauz/bgpgen_prepare"' '"GRAPH_ROOT": "data/pipeline/wdbench_literals"')
         if [[ $STAGE == train ]]; then
             [[ -n "${VARIANT:-}" ]] || { echo "WORKLOAD=bgpgen train needs VARIANT=fice_drop or fice_censored" >&2; exit 1; }
             env_pairs+=("\"VARIANT\": \"$VARIANT\"" "\"TAG\": \"_bgpgen_$VARIANT\"")
@@ -95,6 +98,10 @@ case $STAGE in
     prepare)
         cpus=8; memory=260; duration="1 day"
         [[ $DS == watdiv ]] && memory=96 ;;
+    rebuild)
+        [[ $WORKLOAD == wdbench ]] || { echo "rebuild is for WORKLOAD=wdbench" >&2; exit 1; }
+        cpus=8; memory=320; duration="1 day"      # 365M entities instead of 265M (cut literals merged)
+        command_json='["bash", "/project_ghent/fice_wdbench/repo/dockerfiles/gpulab/run_fice_literals_wdbench.sh"]' ;;
     train)
         gpus=1; cpus=8; memory=450; duration="2 weeks"; tmpfs_gb=150
         [[ $DS == watdiv ]] && { memory=160; tmpfs_gb=50; }
@@ -109,7 +116,7 @@ case $STAGE in
                 command_json="[\"bash\", \"-c\", \"df -h /project_scratch && mkdir -p /project_scratch/fice_store && exec bash $RUN train\"]" ;;
             *) echo "STORE must be tmpfs or scratch" >&2; exit 1 ;;
         esac ;;
-    *) echo "stage must be copy, prepare or train" >&2; exit 1 ;;
+    *) echo "stage must be copy, prepare, train or rebuild" >&2; exit 1 ;;
 esac
 
 environment="{$(IFS=,; echo "${env_pairs[*]}")}"
