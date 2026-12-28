@@ -26,7 +26,7 @@
 #     | ssh $JOB "mkdir -p $D/repo/data && tar -C $D/repo/data --no-same-owner -xf -"
 # (~2 GB), then cancel the copy job.
 #
-# Memory: the YAGO graph is 1.1 GB and the local run fitted in vw-trainer's 31 GB, so 40 GB per GPU (estimate).
+# Memory: the YAGO graph is 1.1 GB and the local run fitted in vw-trainer's 31 GB, so 16 GB per GPU plus 16 GB (estimate; raise CPU_MEMORY_GB if a training is killed).
 set -euo pipefail
 
 STAGE=${1:?copy or train}
@@ -46,7 +46,7 @@ case $STAGE in
         command_json='["sleep", "infinity"]' ;;
     train)
         gpus=${GPUS:-$(wc -w <<< "$BUDGETS")}; cpus=$((4 * gpus)); duration="1 week"
-        memory=$((20 + 40 * gpus))
+        memory=$((16 + 16 * gpus))
         # exec: the run script has to receive GPULab's halt signal itself
         command_json="[\"bash\", \"-c\", \"exec bash $RUN '$BUDGETS'\"]" ;;
     *) echo "stage must be copy or train" >&2; exit 1 ;;
