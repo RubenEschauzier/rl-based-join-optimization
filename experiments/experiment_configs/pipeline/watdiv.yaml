@@ -1,0 +1,62 @@
+# WatDiv (scale factor 2000, 218,293,997 distinct triples), our generator's workload (PIPELINE_SPEC stage 9 as for
+# WDBench). The queries are statistics_based_watdiv_fast (generated 2026-11-13..15, the fast estimated method that
+# the YAGO and WDBench workloads copied; kept as is, 2026-12-28). Its old sub-query labels (5 s timeout) and
+# features are not reused: prepare relabels at 15 s like the other datasets. Paths are those of ~/watdiv_prepare on
+# .227, where prepare runs; QLever WatDiv on .216 / .225 / .226 (qlever_watdiv_labels.env: 13 x 2048 MB + 2 x 6144 MB
+# big lane on ports 7013-7014).
+dataset: watdiv
+root: data/pipeline/watdiv
+
+graph:
+  nt: data/watdiv/dataset.nt                       # the dump the QLever index was built from (31.6 GB, with duplicate lines)
+  qlever_index: data/qlever/qlever_watdiv
+  cache: data/statistics_based_generation/watdiv_stream   # graph_build.py's graph/ (GNCE occurrences, our index pass)
+  endpoints: [http://10.2.32.216:7000, http://10.2.32.216:7001, http://10.2.32.216:7002, http://10.2.32.216:7003,
+              http://10.2.32.216:7004, http://10.2.32.216:7005, http://10.2.32.216:7006, http://10.2.32.216:7007,
+              http://10.2.32.216:7008, http://10.2.32.216:7009, http://10.2.32.216:7010, http://10.2.32.216:7011,
+              http://10.2.32.216:7012, http://10.2.32.216:7013, http://10.2.32.216:7014, http://10.2.32.225:7000,
+              http://10.2.32.225:7001, http://10.2.32.225:7002, http://10.2.32.225:7003, http://10.2.32.225:7004,
+              http://10.2.32.225:7005, http://10.2.32.225:7006, http://10.2.32.225:7007, http://10.2.32.225:7008,
+              http://10.2.32.225:7009, http://10.2.32.225:7010, http://10.2.32.225:7011, http://10.2.32.225:7012,
+              http://10.2.32.225:7013, http://10.2.32.225:7014, http://10.2.32.226:7000, http://10.2.32.226:7001,
+              http://10.2.32.226:7002, http://10.2.32.226:7003, http://10.2.32.226:7004, http://10.2.32.226:7005,
+              http://10.2.32.226:7006, http://10.2.32.226:7007, http://10.2.32.226:7008, http://10.2.32.226:7009,
+              http://10.2.32.226:7010, http://10.2.32.226:7011, http://10.2.32.226:7012, http://10.2.32.226:7013,
+              http://10.2.32.226:7014]
+
+generate:
+  kind: import                                     # 8 shapes x ~20k + the _qlever_failed files (44,764 failed)
+  source: data/generated_queries/statistics_based_watdiv_fast
+
+splits:                                            # as YAGO / WDBench
+  heldout_templates: 0
+  val: 0.1
+  test: generated
+  seed: 0
+
+external_test:                                     # the 20 WatDiv basic templates x 20 (counted 11-17); as WDBench
+  - name: watdiv_basic
+    source: external/watdiv/watdiv_basic.txt
+    min_patterns: 3                                # drops the 40 two-pattern queries (L1/L3 style), 360 kept
+    drop_variable_predicates: true
+    count_timeout_s: 300
+
+labels:
+  subquery_timeout_s: 15
+
+stats:                                             # friendOf (90M triples) needs more than the 2 GB instances
+  big_endpoint: http://10.2.32.216:7014
+
+methods: [ours, gnce, fice, qlever]
+timeout_s: 60
+
+fice:
+  large_graph: true   # as WDBench: 218M triples
+  train:
+    epochs: 35        # as ours and FICE on WDBench
+    resume: true
+
+gnce:
+  rdf2vec:
+    walker: streaming   # as WDBench (gnce_walks.py, same settings as their generate_embeddings.py)
+    inductive: true     # E4b: also GNCE as deployed, both variants
