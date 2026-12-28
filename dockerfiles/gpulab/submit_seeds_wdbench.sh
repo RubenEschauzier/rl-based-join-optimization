@@ -11,8 +11,14 @@
 #   WORKLOAD=bgpgen       train on the BGPgen workload instead (E5; copy its features and labels too, below)
 #   WORKLOAD=watdiv       WatDiv instead of WDBench: its own folder /project_ghent/ours_watdiv, copy below. There is no
 #                         vw-trainer seed 0 on WatDiv, so give it all seeds, e.g. SEEDS="0 1 2"
+#   SITE=antwerp          the storage of clusters 101-104 (/project_antwerp instead of /project_ghent, everywhere below)
+#   EPOCHS=60             another epoch cap than the config's 35 (new runs and continued ones)
 #   STORE=tmpfs|scratch   where the job puts the 45 GB local graph and the 35 GB validation graphs: memory (default),
 #                         or the node's local disk (/project_scratch/ours_store, kept after the job: remove it after)
+# The budget curve, one job per budget, each from scratch, on the smallest GPU that should fit: V100 32 GB (cluster 103)
+# for 10k, 20k and 50k (50k not measured; if it runs out of memory, cluster 101), A100 80 GB (cluster 101) for 200k:
+#   for r in "103 10k" "103 20k" "103 50k" "101 200k"; do set -- $r; SITE=antwerp CLUSTER_ID=$1 BUDGET=$2 CPUS=4 \
+#     STORE=scratch EPOCHS=60 SEEDS=0 dockerfiles/gpulab/submit_seeds_wdbench.sh train; done
 # Fewer GPUs free: split the seeds over jobs (SEEDS="1 2", then SEEDS="3 4"); each job copies the graph itself.
 # Only one job per seed, queued ones included: they write to the same run folder.
 #
@@ -51,17 +57,25 @@ STAGE=${1:?copy or train}
 : "${PROJECT:?Set PROJECT to your GPULab project name}"
 GPULAB_CERT="${GPULAB_CERT:-${HOME}/pemfiles/login_ilabt_imec_be_reschauz@ugent.be.pem}"
 IMAGE="${IMAGE:-buildpack-deps:bookworm}"          # curl and a recent glibc; the torch wheels bring CUDA
-[[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}"
+SITE=${SITE:-ghent}
+case $SITE in
+    ghent) [[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-any}" || CLUSTER_ID="${CLUSTER_ID:-11}" ;;
+    antwerp) [[ $STAGE == copy ]] && CLUSTER_ID="${CLUSTER_ID:-102}" || CLUSTER_ID="${CLUSTER_ID:-101}" ;;
+    *) echo "SITE must be ghent or antwerp" >&2; exit 1 ;;
+esac
+PROJECT_DIR=/project_$SITE
 cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUSTER_ID},"
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
 BUDGET=${BUDGET:-10k}
 WORKLOAD=${WORKLOAD:-wdbench}
 [[ $WORKLOAD == watdiv ]] && DS=watdiv || DS=wdbench
-RUN=/project_ghent/ours_$DS/repo/dockerfiles/gpulab/run_seeds_wdbench.sh
+RUN=$PROJECT_DIR/ours_$DS/repo/dockerfiles/gpulab/run_seeds_wdbench.sh
 SEEDS=${SEEDS:-1 2 3 4}
 n_seeds=$(wc -w <<< "$SEEDS")
 
-gpus=0; restartable=true; storage=""; environment="{\"WORKLOAD\": \"$WORKLOAD\"}"
+gpus=0; restartable=true; storage=""
+env_common="\"WORKLOAD\": \"$WORKLOAD\", \"WORK\": \"$PROJECT_DIR/ours_$DS\", \"EPOCHS\": \"${EPOCHS:-}\""
+environment="{$env_common}"
 case $STAGE in
     copy)
         cpus=2; memory=4; duration="12 hours"; restartable=false
@@ -78,7 +92,7 @@ case $STAGE in
                 command_json="[\"bash\", \"-c\", \"exec bash $RUN $BUDGET '$SEEDS'\"]" ;;
             scratch)
                 storage=', {"hostPath": "/project_scratch", "containerPath": "/project_scratch"}'
-                environment="{\"STORE_DIR\": \"/project_scratch/ours_store\", \"WORKLOAD\": \"$WORKLOAD\"}"
+                environment="{\"STORE_DIR\": \"/project_scratch/ours_store\", $env_common}"
                 command_json="[\"bash\", \"-c\", \"df -h /project_scratch && mkdir -p /project_scratch/ours_store && exec bash $RUN $BUDGET '$SEEDS'\"]" ;;
             *) echo "STORE must be tmpfs or scratch" >&2; exit 1 ;;
         esac ;;
@@ -95,7 +109,7 @@ job_json=$(cat <<EOF
       "command": ${command_json},
       "environment": ${environment},
       "portMappings": [],
-      "storage": [{"hostPath": "/project_ghent", "containerPath": "/project_ghent"}${storage}]
+      "storage": [{"hostPath": "$PROJECT_DIR", "containerPath": "$PROJECT_DIR"}${storage}]
     },
     "resources": {
       ${cluster_json}

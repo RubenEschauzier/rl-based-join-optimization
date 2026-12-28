@@ -7,6 +7,8 @@
 # (data/pipeline/wdbench_bgpgen); runs, logs and validation graphs get a _bgpgen suffix.
 # WORKLOAD=watdiv: WatDiv's own graph, index and workload (qf_hcs_<BUDGET>_local_codes_watdiv.yaml), everything in
 # /project_ghent/ours_watdiv.
+# EPOCHS: another epoch cap than the config's. Jobs on the same node may share STORE_DIR (STORE=scratch): the graph is
+# copied once, under a lock; the environment too. The validation graphs are per budget: one job per budget.
 # A seed whose run already has all epochs is skipped; an unfinished one continues from its last full epoch.
 set -euo pipefail
 
@@ -39,6 +41,8 @@ trap halt USR1
 
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 export UV_CACHE_DIR=/tmp/uv-cache UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR=$WORK/uv/python PATH=$WORK/uv/bin:$PATH
+mkdir -p "$WORK/uv"; exec 8>"$WORK/uv/train-env.lock"      # several jobs may start at the same time
+flock 8 & wait $! || echo "no lock on $WORK, going on without"
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$WORK/uv/bin" UV_NO_MODIFY_PATH=1 sh
 TENV=$WORK/uv/train-env
 if [ ! -e "$TENV/complete" ]; then
@@ -47,6 +51,7 @@ if [ ! -e "$TENV/complete" ]; then
         --extra-index-url https://download.pytorch.org/whl/cu121 --index-strategy unsafe-best-match
     touch "$TENV/complete"
 fi
+flock -u 8 || true
 PY=$TENV/bin/python
 export PYTHONUNBUFFERED=1 PYTHONPATH=.
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
@@ -54,11 +59,13 @@ $PY -c "import torch; n = torch.cuda.device_count(); print(n, 'GPUs'); [torch.on
 
 # The local graph is read at random places all the time: from memory or local disk, not over NFS.
 GRAPH=$WORK/repo/data/statistics_based_generation/$GRAPH_NAME/graph
+exec 9>"$STORE_DIR/graph.lock"; flock 9 & wait $!
 if [ ! -e "$STORE_DIR/graph/manifest.json" ]; then
     echo "$(date) copying $(du -sh "$GRAPH" | cut -f1) graph to $STORE_DIR"
     rm -rf "$STORE_DIR/graph.partial"; cp -r "$GRAPH" "$STORE_DIR/graph.partial"; mv "$STORE_DIR/graph.partial" "$STORE_DIR/graph"
     echo "$(date) copied"
 fi
+flock -u 9
 
 BASE=experiments/experiment_configs/quotient_encoder/qf_hcs_${BUDGET}_local_codes_$DS.yaml
 VAL_GRAPHS=$STORE_DIR/val_graphs_$BUDGET$SUFFIX   # shared by the seeds of this job: seed one builds it, the others wait
@@ -74,6 +81,8 @@ if "$SUFFIX":                       # the BGPgen workload: its queries and label
 cfg["encoder"]["local"]["graph"] = "$STORE_DIR/graph"
 cfg["encoder"]["local"]["val_graphs"] = "$VAL_GRAPHS"
 cfg["training"]["seed"] = seed
+if "${EPOCHS:-}":
+    cfg["training"]["n_epoch"] = int("${EPOCHS:-0}")
 cfg["training"]["name"] = f"{cfg['training']['name']}$SUFFIX" + f"_seed{seed}"
 cfg["training"]["output_root"] = "$WORK/runs"
 yaml.safe_dump(cfg, open(out, "w"), sort_keys=False)
@@ -83,6 +92,7 @@ PYTHON
 latest_run() { ls -dt "$WORK/runs/qf_hcs_${BUDGET}_local_codes_${DS}${SUFFIX}_seed$1"-* 2>/dev/null | head -1 || true; }     # no run yet: ls fails, and pipefail + set -e would end the job
 epochs_done() { [ -f "$1/train_progress.json" ] && $PY -c "import json,sys; print(len(json.load(open(sys.argv[1]))['val_loss']))" "$1/train_progress.json" || echo 0; }
 N_EPOCH=$($PY -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['training']['n_epoch'])" "$BASE")
+N_EPOCH=${EPOCHS:-$N_EPOCH}
 
 gpu=0; first=1
 for seed in $SEEDS; do
