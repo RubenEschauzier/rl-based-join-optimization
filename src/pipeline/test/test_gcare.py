@@ -11,6 +11,7 @@ import random
 import subprocess
 import threading
 
+import numpy as np
 import pytest
 
 from src.pipeline.methods import gcare
@@ -104,3 +105,18 @@ def test_concurrent_runs_keep_their_estimates(tmp_path):
         t.join()
     assert results["a"][str(qa / "a.txt")]["ests"] == [1.0] * 200
     assert results["b"][str(qb / "b.txt")]["ests"] == [4.0] * 200
+
+
+def test_constants_escaped_in_the_dump():
+    """The dump writes é as \\u00E9, the queries as é: the constant is found in both forms."""
+    import types
+    from src.random_query_generation.statistics_based_generation.graph import Terms
+    terms = ['"G\\u00E9rard"', '"plain"', '"\\U0001F6B9"', '"raw é"']
+    data = [t.encode() for t in terms]
+    offsets = np.concatenate([[0], np.cumsum([len(t) for t in data])])
+    graph = types.SimpleNamespace(entity_terms=Terms(np.frombuffer(b"".join(data), np.uint8), offsets),
+                                  n_predicates=1, predicate_iri=lambda i: "<p>")
+    conv = gcare.QueryConverter(graph, [], None)
+    asked = ['"Gérard"', '"plain"', '"\U0001F6B9"', '"raw é"', '"G\\u00E9rard"', '"é"']
+    conv.prepare(asked)
+    assert [conv.entity(t) for t in asked] == [0, 1, 2, 3, 0, None]

@@ -302,6 +302,11 @@ def write_graph(graph, type_pid, out_txt, chunk=1 << 20, log=print):
     return info, classes
 
 
+def escaped(term):
+    """Non-ASCII characters as \\uXXXX: how an N-Triples dump may write what rdflib decodes in the queries."""
+    return "".join(c if c.isascii() else f"\\u{ord(c):04X}" if ord(c) < 0x10000 else f"\\U{ord(c):08X}" for c in term)
+
+
 class QueryConverter:
     """Our queries in G-CARE's query format, as GNCE's transform_query (GCARE_SPEC section 3), with one label per
     query vertex: G-CARE's parser reads `v <id> <label> <dvid>` and nothing more (GNCE writes every type, so a vertex
@@ -319,7 +324,7 @@ class QueryConverter:
         """Look up these constants once (a dictionary-encoded graph has no reverse index)."""
         if self.graph.entity_terms is not None:
             from src.query_featurizers.row_store import term_index
-            self._index = term_index(self.graph.entity_terms, set(terms))
+            self._index = term_index(self.graph.entity_terms, {t for term in terms for t in (term, escaped(term))})
 
     def entity(self, term):
         from src.random_query_generation.statistics_based_generation.graph import IRI_PREFIX
@@ -331,7 +336,7 @@ class QueryConverter:
             return e if e < self.graph.n_entities else None
         if self._index is None:
             raise RuntimeError("QueryConverter.prepare(terms) first")
-        return self._index.get(term)
+        return self._index.get(term, self._index.get(escaped(term)))
 
     def label(self, entity):
         import numpy as np
