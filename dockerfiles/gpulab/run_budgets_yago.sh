@@ -67,7 +67,7 @@ yaml.safe_dump(cfg, open(out, "w"), sort_keys=False)
 print(out)
 PYTHON
 }
-latest_run() { ls -dt "$WORK/runs/yago_budget_$1"-* 2>/dev/null | head -1; }
+latest_run() { ls -dt "$WORK/runs/yago_budget_$1"-* 2>/dev/null | head -1 || true; }     # no run yet: ls fails, and pipefail + set -e would end the job
 epochs_done() { [ -f "$1/train_progress.json" ] && $PY -c "import json,sys; print(len(json.load(open(sys.argv[1]))['val_loss']))" "$1/train_progress.json" || echo 0; }
 N_EPOCH=$($PY -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['training']['n_epoch'])" "$BASE")
 
