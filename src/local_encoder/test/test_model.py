@@ -9,7 +9,7 @@ from src.local_encoder.graph import edges_at, feature_degree
 from src.local_encoder.hub_rows import OTHER, BlockRows, block_rows, hub_rows
 from src.local_encoder.inputs import local_inputs
 from src.local_encoder.local_graph import COLLAPSED, centres_of, entity_moments, extract_local_graphs, hub_mask
-from src.local_encoder.model import LocalEncoder, hashed_ids
+from src.local_encoder.model import HubSummariser, LocalEncoder, hashed_ids
 from src.local_encoder.test.toy import D, toy  # noqa: F401 (toy is a fixture)
 
 HIDDEN, BLOCKS = 16, 4
@@ -153,3 +153,27 @@ def test_truncated_graphs_and_gradients(setup):
     (z * torch.randn_like(z)).sum().backward()
     for name, parameter in encoder.named_parameters():
         assert parameter.grad is not None and parameter.grad.abs().sum() > 0, name
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 40])
+def test_chunked_summaries(setup, monkeypatch, chunk):
+    """The summaries and every gradient are those of all rows at once."""
+    encoder, centres = _encoder(setup[0]).double(), centres_of(setup[0], D)
+    g, block, *H = setup
+    x = local_inputs(g, extract_local_graphs(g, centres, D), block, hub_rows(g, D, block, 4096), 4096)
+    assert len(x.summary_block) > 1 and len(x.row_to) > 40 and (x.row_to.diff() >= 0).all()
+
+    def run():
+        encoder.zero_grad()
+        H_S, H_R = (h.double().requires_grad_() for h in H)
+        out = encoder.summariser(x.summary_block, x.row_to, x.row_feat, x.row_block, x.row_mom.double(), H_S, H_R)
+        (out * torch.arange(out.numel()).view_as(out).cos()).sum().backward()
+        return [out.detach(), H_S.grad, H_R.grad, *(p.grad.clone() for p in encoder.summariser.parameters())]
+
+    whole, calls = run(), []
+    monkeypatch.setattr(HubSummariser, "MAX_ROWS", 0)
+    monkeypatch.setattr(HubSummariser, "ROW_CHUNK", chunk)
+    encoder.summariser.read_in.register_forward_hook(lambda *_: calls.append(1))
+    for a, b in zip(run(), whole):
+        torch.testing.assert_close(a, b, atol=1e-10, rtol=1e-10)
+    assert len(calls) > 1           # several chunks

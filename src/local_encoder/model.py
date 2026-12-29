@@ -7,19 +7,25 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from src.local_encoder.hub_rows import OTHER
 from src.local_encoder.codes import ResidualVQ
 from src.local_encoder.entities import EntityInputs
 from src.local_encoder.inputs import LocalInputs
 from src.quotient_encoder.model import (MAX_TRIPLES, EntityReadIn, QuotientEncoder, ScatterMax, _block, _mlp,
-                                        log_sum, sum_max)
+                                        log_sum, owner_chunks, sum_max)
 
 MOMENTS = 6
 
 
 class HubSummariser(nn.Module):
-    """s(h): EntityReadIn over the hub's (feature, block) rows, with a learned state for the OTHER block."""
+    """s(h): EntityReadIn over the hub's (feature, block) rows, with a learned state for the OTHER block.
+    The rows are sorted by hub. Batches of more than MAX_ROWS rows are read in chunks of whole hubs, in training
+    recomputed in the backward pass, which takes about twice as long: WatDiv's batches have about 5M rows (20 GB)."""
+
+    MAX_ROWS = 2_000_000        # about 8 GB of GPU memory in training
+    ROW_CHUNK = 500_000         # about 2 GB
 
     def __init__(self, hidden):
         super().__init__()
@@ -29,7 +35,18 @@ class HubSummariser(nn.Module):
     def forward(self, own_block, row_to, row_feat, row_block, row_mom, H_S, H_R):
         blocks = torch.cat([H_S, self.other_block])
         row_block = torch.where(row_block == OTHER, len(H_S), row_block)
-        return self.read_in(len(own_block), row_to, row_feat, row_block, row_mom, own_block, blocks, H_R, len(H_R))
+        rows = row_to, row_feat, row_block, row_mom
+        if len(row_to) <= self.MAX_ROWS:
+            return self.read_in(len(own_block), *rows, own_block, blocks, H_R, len(H_R))
+        parts = []
+        for hubs, chunk in owner_chunks(row_to, len(own_block), self.ROW_CHUNK):
+            to, *values = (column[chunk] for column in rows)
+            args = hubs.stop - hubs.start, to - hubs.start, *values, own_block[hubs], blocks, H_R, len(H_R)
+            if self.training and torch.is_grad_enabled():
+                parts.append(checkpoint(self.read_in, *args, use_reentrant=False))
+            else:
+                parts.append(self.read_in(*args))
+        return torch.cat(parts)
 
 
 class RelationalLayer(nn.Module):

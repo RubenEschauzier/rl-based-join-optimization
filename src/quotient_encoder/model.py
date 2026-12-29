@@ -80,6 +80,17 @@ def sum_max(src, index, n):
     return torch.cat([log_sum(src, index, n), ScatterMax.apply(src, index, n)], 1)
 
 
+def owner_chunks(owner, n, size):
+    """Slices (owners, rows) over rows sorted by owner (0..n-1): every chunk holds all rows of its owners, and at
+    most size rows plus those of one owner."""
+    end = torch.cumsum(torch.bincount(owner, minlength=n), 0)           # rows up to and including an owner
+    cuts = torch.arange(size, len(owner), size, device=owner.device)
+    nodes = torch.unique(torch.cat([cuts.new_tensor([0, n]), torch.searchsorted(end, cuts)]))
+    rows = torch.cat([end.new_zeros(1), end])[nodes].tolist()
+    nodes = nodes.tolist()
+    return [(slice(*nodes[i:i + 2]), slice(*rows[i:i + 2])) for i in range(len(nodes) - 1)]
+
+
 def gather_rows(ptr, entity_ids):
     """Row indices of the CSR rows of entity_ids and, per row, the position of its entity in entity_ids."""
     starts = ptr[entity_ids]
@@ -126,14 +137,9 @@ class QuotientFactorGNN(nn.Module):
         supernodes; in training the chunks are recomputed in the backward pass."""
         if len(owner) <= self.FEATURE_CHUNK:
             return self._super_feature_rows(feature, moments, owner, n)
-        end = torch.cumsum(torch.bincount(owner, minlength=n), 0)           # rows up to and including a supernode
-        cuts = torch.arange(self.FEATURE_CHUNK, len(owner), self.FEATURE_CHUNK, device=owner.device)
-        nodes = torch.unique(torch.cat([cuts.new_tensor([0, n]), torch.searchsorted(end, cuts)]))
-        rows = torch.cat([end.new_zeros(1), end])[nodes].tolist()
-        nodes, parts = nodes.tolist(), []
-        for i in range(len(nodes) - 1):
-            chunk = slice(rows[i], rows[i + 1])
-            args = feature[chunk], moments[chunk], owner[chunk] - nodes[i], nodes[i + 1] - nodes[i]
+        parts = []
+        for nodes, chunk in owner_chunks(owner, n, self.FEATURE_CHUNK):
+            args = feature[chunk], moments[chunk], owner[chunk] - nodes.start, nodes.stop - nodes.start
             if self.training and torch.is_grad_enabled():
                 # not reentrant: none of the inputs needs a gradient, only the parameters
                 parts.append(checkpoint(self._super_feature_rows, *args, use_reentrant=False))
