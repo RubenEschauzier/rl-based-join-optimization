@@ -54,6 +54,10 @@ def main():
         raise SystemExit(f"{link} is a real directory: this root built its own graph, nothing to share")
     else:
         link.symlink_to(source.resolve(), target_is_directory=True)
+    raw = target / "raw" / f"{graph}.nt"        # their loader downloads the dump when this file is missing, even though
+    raw.parent.mkdir(exist_ok=True)             # it only reads `processed`; empty, as link_graph leaves it
+    if not raw.exists():
+        raw.touch()
     (root / ".done").mkdir(exist_ok=True)
     for src, dst in ((other / ".done" / "fice_graph", root / ".done" / "fice_graph"),
                      (fice.method_dir(other) / "graph_build.json", fice.method_dir(root) / "graph_build.json")):
