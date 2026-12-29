@@ -43,7 +43,7 @@ training:
   lr: 0.0001
   n_epoch: 35
   name: qf_hcs_10k_local_codes_watdiv
-  num_workers: 1
+  num_workers: 4
   output_root: /users/reschauz/rl-based-join-optimization/data/pipeline/watdiv/methods/ours/ablations
   seed: 0
   subquery_fraction: 1.0     # all sub-queries every epoch (user, 2026-12-24)

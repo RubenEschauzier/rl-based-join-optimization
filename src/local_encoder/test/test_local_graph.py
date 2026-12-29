@@ -4,7 +4,8 @@ import dataclasses
 import numpy as np
 import pytest
 
-from src.local_encoder.graph import GraphView, feature_degree, open_graph
+from src.local_encoder.graph import (GraphView, _compiled_feature_degree, _feature_degree_numpy, feature_degree,
+                                     open_graph)
 from src.local_encoder.local_graph import (CENTRE, COLLAPSED, HUB, LIGHT, OUTER, centres_of, entity_moments,
                                            extract_local_graphs, hub_mask, local_graph_sizes)
 from src.local_encoder.test.toy import D, LITERAL, toy, toy_triples  # noqa: F401 (toy is a fixture)
@@ -87,7 +88,15 @@ def test_feature_degree(toy):
     u = np.repeat(np.arange(g.n_entities), g.n_features)
     f = np.tile(np.arange(g.n_features), g.n_entities)
     expected = [sum(1 for ff, _ in adj[a] if ff == b) for a, b in zip(u, f)]
-    assert feature_degree(g, u, f).tolist() == expected
+    assert _feature_degree_numpy(g, u, f).tolist() == expected
+    for ptr_type, key_type in ((np.int64, np.int16), (np.int64, np.int32), (np.int32, np.int64)):
+        typed = dataclasses.replace(g, out_ptr=g.out_ptr.astype(ptr_type), in_ptr=g.in_ptr.astype(ptr_type),
+                                    out_p=g.out_p.astype(key_type), in_p=g.in_p.astype(key_type))
+        assert _compiled_feature_degree(np.dtype(ptr_type).name, np.dtype(key_type).name) is not None
+        assert feature_degree(typed, u, f).tolist() == expected
+    assert feature_degree(g, u[:0], f[:0]).tolist() == []
+    with pytest.raises(IndexError):
+        feature_degree(g, np.array([g.n_entities]), np.array([0]))
 
 
 @pytest.mark.parametrize("batch_size", [1, 4, 100])
