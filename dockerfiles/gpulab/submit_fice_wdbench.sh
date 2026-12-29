@@ -9,7 +9,8 @@
 #                              cuts a literal at its first space, 12-28), for evaluating the trained models; no GPU, any
 #                              free node, in a root of its own: repo/data/pipeline/wdbench_literals. Can run next to train.
 #   dockerfiles/gpulab/submit_fice_wdbench.sh eval       both trained models on the validation set, on the graph they were
-#                              trained on and on the rebuilt one: V100 (cluster 6), results in eval/<graph>/, log logs/fice_eval.log
+#                              trained on and on the rebuilt one: V100 (cluster 6), results in eval/<graph>/, log logs/fice_eval.log.
+#                              Other clusters need /project_scratch too (9, 12, 13)
 #   DRY_RUN=1 ... prints the job, submits nothing.
 # Other resources: CLUSTER_ID, CPUS, CPU_MEMORY_GB, MIN_DURATION, MAX_DURATION. The cluster needs /project_ghent.
 #   CLUSTER_ID=13 ... train    RTX PRO 6000 (96 GB), 503 GB RAM: STORE=scratch by default there
@@ -107,8 +108,11 @@ case $STAGE in
         command_json='["bash", "/project_ghent/fice_wdbench/repo/dockerfiles/gpulab/run_fice_literals_wdbench.sh"]' ;;
     eval)
         [[ $WORKLOAD == wdbench ]] || { echo "eval is for WORKLOAD=wdbench" >&2; exit 1; }
-        gpus=1; cpus=4; memory=450; duration="1 day"   # as train; the rebuilt graph has 37% more entities
-        storage=', {"hostPath": "tmpfs", "containerPath": "/store", "sizeGb": 150}'
+        # train peaked at 276 GB, 125 GB of it the factor graph in the tmpfs. The rebuilt graph's entity maps are larger,
+        # so the graph goes to the node's local disk (the run script removes it at the end).
+        gpus=1; cpus=2; memory=300; duration="1 day"
+        storage=', {"hostPath": "/project_scratch", "containerPath": "/project_scratch"}'
+        env_pairs+=('"STORE_DIR": "/project_scratch/fice_store_eval"')
         command_json='["bash", "/project_ghent/fice_wdbench/repo/dockerfiles/gpulab/run_fice_eval_wdbench.sh"]' ;;
     train)
         gpus=1; cpus=8; memory=450; duration="2 weeks"; tmpfs_gb=150

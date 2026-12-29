@@ -4,10 +4,10 @@
 set -euo pipefail
 
 WORK=${WORK:-/project_ghent/fice_wdbench}
-STORE_DIR=${STORE_DIR:-/store}                  # the job's tmpfs: one factor graph at a time
+STORE_DIR=${STORE_DIR:-/store}                  # tmpfs or the node's local disk: one factor graph at a time
 GRAPHS=${GRAPHS:-wdbench wdbench_literals}
 VARIANTS=${VARIANTS:-fice_drop fice_censored}
-mkdir -p "$WORK/logs"
+mkdir -p "$WORK/logs" "$STORE_DIR"
 exec > >(tee -a "$WORK/logs/fice_eval.log") 2>&1
 echo "== $(date) job ${GPULAB_JOB_ID:-local} eval on $(hostname)"
 cd "$WORK/repo"
@@ -37,4 +37,5 @@ for g in $GRAPHS; do
     FICE_FACTOR_STORE_DIR=$STORE_DIR run "$FICE_PY" "$REPO/experiments/hpc/fice_eval.py" --out "$OUT" ${ALLOW_CPU:+--allow-cpu} "${checkpoints[@]}"
     cd "$REPO"; touch "$OUT/done"
 done
+rm -rf "$STORE_DIR"/wdbench_kg_factor_csc
 echo "== $(date) eval done"
