@@ -12,9 +12,14 @@
 #   WORKLOAD=watdiv       WatDiv instead of WDBench: its own folder /project_ghent/ours_watdiv, copy below. There is no
 #                         vw-trainer seed 0 on WatDiv, so give it all seeds, e.g. SEEDS="0 1 2"
 #   SITE=antwerp          the storage of clusters 101-104 (/project_antwerp instead of /project_ghent, everywhere below)
+#   VARIANT=no_blocks     ablation without the block graph (E3): constants from their local graphs alone. GPU memory
+#                           measured 2026-12-30, 538 steps: median 4.7 GB, 99% 12.1, largest 17.6; needs a V100 (cluster 6),
+#                           not cluster 4 (11 GB)
+#   WORKERS=2             another number of data workers than the config's 1
 #   EPOCHS=60             another epoch cap than the config's 35 (new runs and continued ones)
 #   STORE=tmpfs|scratch   where the job puts the 45 GB local graph and the 35 GB validation graphs: memory (default),
 #                         or the node's local disk (/project_scratch/ours_store, kept after the job: remove it after)
+#                         Never the job's own disk: GPULab kills a job that writes over 10 GB there
 # The budget curve, one job per budget, each from scratch, on the smallest GPU that should fit: V100 32 GB (cluster 103)
 # for 10k, 20k and 50k (50k not measured; if it runs out of memory, cluster 101), A100 80 GB (cluster 101) for 200k:
 #   for r in "103 10k" "103 20k" "103 50k" "101 200k"; do set -- $r; SITE=antwerp CLUSTER_ID=$1 BUDGET=$2 CPUS=4 \
@@ -74,7 +79,7 @@ SEEDS=${SEEDS:-1 2 3 4}
 n_seeds=$(wc -w <<< "$SEEDS")
 
 gpus=0; restartable=true; storage=""
-env_common="\"WORKLOAD\": \"$WORKLOAD\", \"WORK\": \"$PROJECT_DIR/ours_$DS\", \"EPOCHS\": \"${EPOCHS:-}\""
+env_common="\"WORKLOAD\": \"$WORKLOAD\", \"WORK\": \"$PROJECT_DIR/ours_$DS\", \"EPOCHS\": \"${EPOCHS:-}\", \"VARIANT\": \"${VARIANT:-}\", \"WORKERS\": \"${WORKERS:-}\""
 environment="{$env_common}"
 case $STAGE in
     copy)
@@ -101,7 +106,7 @@ esac
 
 job_json=$(cat <<EOF
 {
-  "name": "ours-${DS}-${STAGE}${BUDGET:+-$BUDGET}$([[ $WORKLOAD == bgpgen ]] && echo -bgpgen)",
+  "name": "ours-${DS}-${STAGE}${BUDGET:+-$BUDGET}$([[ $WORKLOAD == bgpgen ]] && echo -bgpgen)${VARIANT:+-$VARIANT}",
   "description": "Learned cardinality estimator on ${DS}: ${STAGE}, budget ${BUDGET}, workload ${WORKLOAD}, seeds ${SEEDS}.",
   "request": {
     "docker": {

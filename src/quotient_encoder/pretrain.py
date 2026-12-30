@@ -40,6 +40,8 @@ from src.local_encoder.entities import LocalGraphCollate
 from src.local_encoder.graph import open_graph
 from src.local_encoder.hub_rows import R_MAX, BlockRows, hub_rows
 from src.local_encoder.model import LocalHubEncoder
+from src.local_encoder.neighbourhood_only import NeighbourhoodEncoder
+from src.local_encoder.statistics_only import MomentsCollate, StatisticsOnlyEncoder
 from src.local_encoder.validation import ConstantTables
 from src.models.model_instantiator import ModelFactory
 from src.quotient_encoder.data import GraphDictionary, NumericTerms, QuotientExamples
@@ -73,7 +75,12 @@ def build_model(cfg, device):
     if "local" in enc_cfg:
         if enc_cfg.get("moment_transform", "none") != "none":
             raise ValueError("moment_transform applies to the incidence rows, which the local encoder does not read")
-        encoder = LocalHubEncoder(cfg["index"]["directory"], **shared, codes=enc_cfg["local"].get("codes"))
+        if enc_cfg["local"].get("statistics_only"):             # ablation: no GNN, exact statistics only
+            encoder = StatisticsOnlyEncoder(cfg["index"]["directory"], enc_cfg["hidden"])
+        elif enc_cfg["local"].get("neighbourhood_only"):        # ablation: local graphs without the block graph
+            encoder = NeighbourhoodEncoder(cfg["index"]["directory"], enc_cfg["hidden"], enc_cfg["local"].get("codes"))
+        else:
+            encoder = LocalHubEncoder(cfg["index"]["directory"], **shared, codes=enc_cfg["local"].get("codes"))
     else:
         encoder = QuotientFactorEncoder(cfg["index"]["directory"], **shared,
                                         moment_transform=enc_cfg.get("moment_transform", "none"),
@@ -95,7 +102,8 @@ def build_model(cfg, device):
 
 def build_inputs(cfg, encoder, val_entities):
     """The training collate function, and the ConstantTables of the validation constants. Without encoder.local,
-    Batch.from_data_list and None: the encoder reads its own rows."""
+    Batch.from_data_list and None: the encoder reads its own rows. Where the second is None, validation batches are
+    collated like the training batches."""
     local = cfg["encoder"].get("local")
     if local is None:
         return Batch.from_data_list, None
@@ -106,6 +114,10 @@ def build_inputs(cfg, encoder, val_entities):
     # hub_rows: a file of local_encoder.build_index, whose --D-min and --r-max must fit D_train, D_eval and r_max
     hubs = (BlockRows.load(local["hub_rows"]) if local.get("hub_rows")
             else hub_rows(g, min(low, local["D_eval"]), block, r_max))
+    if local.get("neighbourhood_only") and (hubs.block > 0).any():
+        raise ValueError("neighbourhood_only: these hub_rows hold blocks, make them with local_encoder.neighbourhood_only")
+    if local.get("statistics_only"):
+        return MomentsCollate(g, hubs, local["D_eval"]), None
     train = LocalGraphCollate(g, block, hubs, (low, high), local.get("n_max"), local.get("max_subjects"), r_max)
     # val_graphs: a directory for the validation constants' local graphs, one per index and split
     sources = [local["graph"], *([local["hub_rows"]] if local.get("hub_rows") else []),
@@ -205,10 +217,11 @@ def main():
     n_full = val_examples.n_full
     keep = np.random.default_rng(0).permutation(val_examples.n_sub)[:tr["subquery_val_examples"]] + n_full
     collate_train, val_constants = build_inputs(cfg, model.encoder, val_examples.node_ids[val_examples.node_ids >= 0])
+    collate_val = collate_train if val_constants is None else Batch.from_data_list
     full_val = DataLoader(torch.utils.data.Subset(val_examples, list(range(n_full))), batch_size=256,
-                          collate_fn=Batch.from_data_list)
+                          collate_fn=collate_val)
     sub_val = DataLoader(torch.utils.data.Subset(val_examples, keep.tolist()), batch_size=512,
-                         collate_fn=Batch.from_data_list)
+                         collate_fn=collate_val)
     print(f"[qf] train {examples.n_full:,} full + {examples.n_sub:,} sub-queries "
           f"({tr['subquery_fraction']:.0%} per epoch); val {n_full:,} full + {len(keep):,} sub-queries "
           f"({time.perf_counter() - start:.0f}s)", flush=True)

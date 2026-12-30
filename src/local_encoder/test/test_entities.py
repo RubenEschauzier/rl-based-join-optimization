@@ -6,7 +6,7 @@ from torch.utils.data import DataLoader
 
 from src.datastructures.subquery_training import EXACT, RIGHT, censored_l1
 from src.local_encoder.entities import LocalGraphCollate, entity_inputs
-from src.local_encoder.hub_rows import hub_rows
+from src.local_encoder.hub_rows import hub_rows, write_hub_rows
 from src.local_encoder.inputs import local_inputs
 from src.local_encoder.local_graph import extract_local_graphs
 from src.local_encoder.model import LocalHubEncoder
@@ -147,3 +147,56 @@ def test_random_thresholds(setup, monkeypatch):
         collate([_examples()[0]])
     assert 64 <= min(seen) < 80 and 3300 < max(seen) <= 4096
     assert 400 < np.median(seen) < 650                                 # log-uniform: the median is 512
+
+
+def test_statistics_only(setup):
+    """Without a GNN the estimator reads the same exact moments, and its constants all get one vector."""
+    from src.local_encoder.statistics_only import MomentsCollate, StatisticsOnlyEncoder
+    g, _, directory, full, block, hubs = setup
+    encoder = StatisticsOnlyEncoder(directory, hidden=HIDDEN)
+    queries = [_query([(0, 0, 1), (1, 1, 2)], [0, -1, 21]), _query([(0, 2, 1)], [3, -1])]
+    batch = MomentsCollate(g, hubs, D)(queries)
+    ids = batch.entity_inputs.entity
+    rows = encoder.batch_rows(batch, ids)
+    x = _inputs(setup, ids.numpy())
+    expected = full.aggregate_moments((x.moment_to, x.moment_feat, None, x.moment))
+    for a, b in zip(encoder.aggregate_moments(rows), expected):
+        torch.testing.assert_close(a, b)
+    H_S, H_R = encoder.encode_quotient()
+    z = encoder.encode_batch(batch, ids, H_S, H_R, rows)
+    assert z.shape == (len(ids), HIDDEN) and torch.equal(z, z[:1].expand_as(z))
+    assert not any("gnn" in name for name, _ in encoder.named_parameters())
+
+
+def test_neighbourhood_only(setup, tmp_path):
+    """Without the block graph: no block reaches the inputs, moments stay exact, tables = encoder, all parameters train."""
+    from src.local_encoder.neighbourhood_only import NeighbourhoodEncoder
+    from src.local_encoder.validation import ConstantTables
+    g, _, directory, full, block, hubs = setup
+    torch.manual_seed(0)
+    encoder = NeighbourhoodEncoder(directory, hidden=HIDDEN, codes=dict(M_train=[2, 4], M_eval=4, commitment=0.25))
+    one = encoder.entity_blocks
+    rows = hub_rows(g, 3, one)
+    assert len(rows.feat) < len(hubs.feat) and not rows.block.any()
+    written = write_hub_rows(g, 3, one, tmp_path / "hub_rows.npz", workers=2, chunk_edges=5)
+    for name, values in vars(rows).items():
+        np.testing.assert_array_equal(getattr(written, name), values, err_msg=name)
+    everything = np.arange(g.n_entities)
+    x, with_blocks = entity_inputs(g, everything, D, one, rows), _inputs(setup, everything)
+    assert not any(t.any() for t in (x.local.node_block, x.local.summary_block, x.local.row_block))
+    for a, b in zip(encoder.aggregate_moments((x.moment_to, x.moment_feat, None, x.moment)),
+                    full.aggregate_moments((with_blocks.moment_to, with_blocks.moment_feat, None, with_blocks.moment))):
+        torch.testing.assert_close(a, b)
+    encoder.eval()
+    with torch.no_grad():
+        tables = ConstantTables(g, everything, D, one, rows).tables(encoder)
+        torch.testing.assert_close(tables["H_V"][torch.as_tensor(everything)],
+                                   encoder.encode_inputs(x, *encoder.encode_quotient()), atol=1e-5, rtol=1e-5)
+    encoder.train()
+    model = JointQuotientEstimator(encoder, _decoder(tmp_path), embed_slice=(8, 8 + HIDDEN),
+                                   pred_pairs_path=directory / "pred_pairs.npz")
+    batch = LocalGraphCollate(g, one, rows, (4, 8))(_examples())
+    (model(batch)[0]["output"].sum() + encoder.aux_loss).backward()
+    for name, parameter in encoder.named_parameters():
+        assert parameter.grad is not None, name
+    assert not any("gnn" in name for name, _ in encoder.named_parameters())

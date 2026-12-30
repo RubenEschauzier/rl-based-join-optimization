@@ -7,6 +7,8 @@
 # (data/pipeline/wdbench_bgpgen); runs, logs and validation graphs get a _bgpgen suffix.
 # WORKLOAD=watdiv: WatDiv's own graph, index and workload (qf_hcs_<BUDGET>_local_codes_watdiv.yaml), everything in
 # /project_ghent/ours_watdiv.
+# VARIANT=no_blocks (EVALUATION_PLAN E3): without the block graph and its GNN, constants from their local graphs alone;
+# runs, logs and validation graphs get a _no_blocks suffix. WORKERS: another number of data workers than the config's.
 # EPOCHS: another epoch cap than the config's. Jobs on the same node may share STORE_DIR (STORE=scratch): the graph is
 # copied once, under a lock; the environment too. The validation graphs are per budget: one job per budget.
 # A seed whose run already has all epochs is skipped; an unfinished one continues from its last full epoch.
@@ -22,11 +24,16 @@ case $WORKLOAD in
     watdiv) SUFFIX="" DS=watdiv GRAPH_NAME=watdiv_stream ;;
     *) echo "WORKLOAD: wdbench, bgpgen or watdiv"; exit 1 ;;
 esac
+case ${VARIANT:=} in
+    "") ;;
+    no_blocks) SUFFIX=${SUFFIX}_no_blocks ;;
+    *) echo "VARIANT: no_blocks or nothing"; exit 1 ;;
+esac
 WORK=${WORK:-/project_ghent/ours_$DS}
 TRAINER_REPO=/users/reschauz/rl-based-join-optimization   # the paths in the configs
 mkdir -p "$WORK/logs" "$WORK/configs" "$WORK/runs"
 exec > >(tee -a "$WORK/logs/seeds_${BUDGET}${SUFFIX}.log") 2>&1
-echo "== $(date) job ${GPULAB_JOB_ID:-local} budget $BUDGET workload $WORKLOAD seeds $SEEDS on $(hostname)"
+echo "== $(date) job ${GPULAB_JOB_ID:-local} budget $BUDGET workload $WORKLOAD ${VARIANT:+variant $VARIANT }seeds $SEEDS on $(hostname)"
 cd "$WORK/repo"
 
 PIDS=()
@@ -65,6 +72,12 @@ if [ ! -e "$STORE_DIR/graph/manifest.json" ]; then
     rm -rf "$STORE_DIR/graph.partial"; cp -r "$GRAPH" "$STORE_DIR/graph.partial"; mv "$STORE_DIR/graph.partial" "$STORE_DIR/graph"
     echo "$(date) copied"
 fi
+HUB_ROWS=$WORK/repo/data/pipeline/$DS/methods/ours/index/no_blocks/hub_rows.npz
+if [ "$VARIANT" = no_blocks ] && [ ! -e "$HUB_ROWS" ]; then       # once: the hubs' rows by feature only
+    mkdir -p "$(dirname "$HUB_ROWS")"
+    $PY -m src.local_encoder.neighbourhood_only --graph "$STORE_DIR/graph" --out "$HUB_ROWS" --workers 4 & PIDS+=($!); wait $!
+    PIDS=()
+fi
 flock -u 9
 
 BASE=experiments/experiment_configs/quotient_encoder/qf_hcs_${BUDGET}_local_codes_$DS.yaml
@@ -76,10 +89,14 @@ base, seed, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 fix = lambda v: v.replace("$TRAINER_REPO", "$WORK/repo") if isinstance(v, str) else v
 walk = lambda d: {k: walk(v) if isinstance(v, dict) else fix(v) for k, v in d.items()}
 cfg = walk(yaml.safe_load(open(base)))
-if "$SUFFIX":                       # the BGPgen workload: its queries and labels, the same graph and index
+if "$WORKLOAD" == "bgpgen":                       # the BGPgen workload: its queries and labels, the same graph and index
     cfg["data"] = {k: v.replace("/data/pipeline/wdbench/", "/data/pipeline/wdbench_bgpgen/") for k, v in cfg["data"].items()}
 cfg["encoder"]["local"]["graph"] = "$STORE_DIR/graph"
 cfg["encoder"]["local"]["val_graphs"] = "$VAL_GRAPHS"
+if "$VARIANT" == "no_blocks":
+    cfg["encoder"]["local"].update(neighbourhood_only=True, hub_rows="$HUB_ROWS")
+if "${WORKERS:-}":
+    cfg["training"]["num_workers"] = int("${WORKERS:-0}")
 cfg["training"]["seed"] = seed
 if "${EPOCHS:-}":
     cfg["training"]["n_epoch"] = int("${EPOCHS:-0}")
