@@ -175,6 +175,24 @@ def test_pattern_pairs():
     assert got == expect                              # constant node 0 is never a meeting point
 
 
+
+def test_pattern_pairs_of_subqueries():
+    # planning keeps the full query's pairs: a sub-query's pairs are those whose two patterns it holds
+    patterns = [(0, 0, 1), (1, 1, 2), (3, 2, 1), (2, 0, 4), (4, 1, 1)]
+    q = _query(patterns, [5, -1, -1, -1, -1])
+    P = 3
+    a, b, f1, f2, e1, e2 = pattern_pairs(q.edge_index, q.edge_attr, q.edge_pred_id, q.node_entity_id, P,
+                                         with_edges=True)
+    assert (q.edge_index[0, e1] == a).all() and (q.edge_index[0, e2] == b).all()
+    full = list(zip(a.tolist(), b.tolist(), f1.tolist(), f2.tolist(), (e1 // 2).tolist(), (e2 // 2).tolist()))
+    for mask in range(1, 2 ** len(patterns)):
+        members = [j for j in range(len(patterns)) if mask >> j & 1]
+        edges = torch.tensor([2 * j + k for j in members for k in (0, 1)])
+        sa, sb, sf1, sf2 = pattern_pairs(q.edge_index[:, edges], q.edge_attr[edges], q.edge_pred_id[edges],
+                                         q.node_entity_id, P)
+        kept = sorted(r[:4] for r in full if r[4] in members and r[5] in members)
+        assert sorted(zip(sa.tolist(), sb.tolist(), sf1.tolist(), sf2.tolist())) == kept
+
 def test_graph_ids():
     q = SimpleNamespace(term_to_id={"<http://example.com/12>": 0, "?v0": 1, '"lit"': 2},
                         triple_patterns=["<http://example.com/12> <http://example.com/1300> ?v0 .",

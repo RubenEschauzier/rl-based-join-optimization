@@ -32,19 +32,21 @@ from src.quotient_encoder.build import INCIDENCE_MOMENTS
 from src.quotient_encoder.model import predicate_pairs
 
 
-def pattern_pairs(edge_index, edge_attr, edge_pred_id, node_entity_id, n_predicates):
+def pattern_pairs(edge_index, edge_attr, edge_pred_id, node_entity_id, n_predicates, with_edges=False):
     """Ordered pairs of directed edges arriving at the same variable k, as (other end of e1, other end of
-    e2, feature of e1 at k, feature of e2 at k). The edge dst -> src with direction +1 runs s -> o."""
+    e2, feature of e1 at k, feature of e2 at k), and with_edges also the edge ids (e1, e2). The edge
+    dst -> src with direction +1 runs s -> o."""
     src, dst = edge_index
     forward = edge_attr[:, -1] > 0
     keep = (edge_pred_id >= 0) & (node_entity_id[dst] == -1) & (src != dst)
+    eid = torch.nonzero(keep).flatten()
     src, dst, p, forward = src[keep], dst[keep], edge_pred_id[keep], forward[keep]
     feature = torch.where(forward, n_predicates + p, p)        # k = dst is the object of a forward edge
     empty = edge_index.new_zeros(0)
     if len(dst) == 0:
-        return empty, empty, empty, empty
+        return (empty,) * (6 if with_edges else 4)
     order = torch.argsort(dst)
-    src, dst, feature = src[order], dst[order], feature[order]
+    src, dst, feature, eid = src[order], dst[order], feature[order], eid[order]
     _, counts = torch.unique_consecutive(dst, return_counts=True)
     group_start = torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
     per = torch.repeat_interleave(counts, counts)              # partners of each edge (its group size)
@@ -53,6 +55,8 @@ def pattern_pairs(edge_index, edge_attr, edge_pred_id, node_entity_id, n_predica
     i2 = torch.repeat_interleave(group_start, per) + offset
     distinct = i1 != i2
     i1, i2 = i1[distinct], i2[distinct]
+    if with_edges:
+        return src[i1], src[i2], feature[i1], feature[i2], eid[i1], eid[i2]
     return src[i1], src[i2], feature[i1], feature[i2]
 
 
@@ -181,7 +185,8 @@ class JointQuotientEstimator(nn.Module):
             feats[var] = (np.log1p(size) if self.overlap_feature == "exact" else 0.0, np.log1p(hubs), 1.0)
         return torch.as_tensor(feats, device=batch.x.device)
 
-    def forward(self, batch, tables=None):
+    def decoder_inputs(self, batch, tables=None):
+        """The decoder's x and edge_attr: the featurised query with the embeddings put in."""
         node_emb, edge_emb = self.embeddings(batch, tables)
         a, b = self.embed_slice
         if self.mode == "replace":
@@ -190,6 +195,10 @@ class JointQuotientEstimator(nn.Module):
         else:
             x = torch.cat([batch.x, node_emb], 1)
             edge_attr = torch.cat([batch.edge_attr[:, :-1], edge_emb, batch.edge_attr[:, -1:]], 1)
+        return x, edge_attr
+
+    def forward(self, batch, tables=None):
+        x, edge_attr = self.decoder_inputs(batch, tables)
         if self.use_pair_stats:
             pa, pb, f1, f2 = pattern_pairs(batch.edge_index, batch.edge_attr, batch.edge_pred_id,
                                            batch.node_entity_id, self.encoder.n_predicates)
