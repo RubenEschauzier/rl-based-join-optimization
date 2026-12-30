@@ -8,6 +8,8 @@
 #   dockerfiles/gpulab/submit_gcare_wdbench.sh estimate    2. cset, wj, jsub on every file, and the report
 #   dockerfiles/gpulab/submit_gcare_wdbench.sh sumrdf      3. optional: SumRDF, build and estimates
 #   DRY_RUN=1 ... prints the job, submits nothing. `copy`: a small job that only waits, to copy files into.
+#   WORKLOAD=bgpgen ... estimate   the same estimators on BGPgen's validation queries (E5), with the summaries of step 1;
+#                                  results in out_bgpgen/. Needs data/pipeline/wdbench_bgpgen in the repo folder below
 # One stage at a time: they share out/report.json. A stage that fails or is halted continues where it stopped.
 # Other resources: CLUSTER_ID (default any that mounts /project_ghent), CPUS (also the number of workers),
 # CPU_MEMORY_GB, MIN_DURATION, MAX_DURATION (default GPULab's: never halted in the first week, cancelled after two).
@@ -31,6 +33,8 @@ CLUSTER_ID="${CLUSTER_ID:-any}"
 cluster_json=""; [[ $CLUSTER_ID == any ]] || cluster_json="\"clusterId\": ${CLUSTER_ID},"
 SSH_PUB_KEY="${SSH_PUB_KEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINrM6/FhK42PO98OzVO8kgVCx9ea9yfvmYhpcWmR1ja3}"
 WORK=/project_ghent/gcare_wdbench
+WORKLOAD=${WORKLOAD:-ours}
+[[ $WORKLOAD == ours || ( $WORKLOAD == bgpgen && $STAGE != build ) ]] || { echo "WORKLOAD must be ours or bgpgen (bgpgen has no build stage)" >&2; exit 1; }
 
 restartable=true; durations=""
 case $STAGE in
@@ -50,13 +54,13 @@ command_json="[\"bash\", \"-c\", \"exec bash ${WORK}/repo/dockerfiles/gpulab/run
 
 job_json=$(cat <<EOF
 {
-  "name": "gcare-wdbench-${STAGE}",
-  "description": "G-CARE cardinality estimators on WDBench, CPU only: ${STAGE}.",
+  "name": "gcare-wdbench-${STAGE}$([[ $WORKLOAD == ours ]] || echo "-$WORKLOAD")",
+  "description": "G-CARE cardinality estimators on WDBench, CPU only: ${STAGE}, workload ${WORKLOAD}.",
   "request": {
     "docker": {
       "image": "${IMAGE}",
       "command": ${command_json},
-      "environment": {"WORK": "${WORK}", "WORKERS": "${cpus}"},
+      "environment": {"WORK": "${WORK}", "WORKERS": "${cpus}", "WORKLOAD": "${WORKLOAD}"},
       "portMappings": [],
       "storage": [{"hostPath": "/project_ghent", "containerPath": "/project_ghent"}]
     },
